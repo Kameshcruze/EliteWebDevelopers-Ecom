@@ -1,0 +1,6 @@
+{
+  "name": "Commerce Studio — Mobile-First Storefront & Admin",
+  "description": "Reusable mobile-first ecommerce storefront and admin panel with UPI QR checkout, WhatsApp order updates, role-based access, and locked Site Editor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

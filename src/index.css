@@ -1,0 +1,282 @@
+@import "tailwindcss";
+
+:root {
+  --primary: #1F6F5C;
+  --primary-hover: #18594A;
+  --bg: #FAFAF7;
+  --ink: #1A1A1A;
+  --muted: #4A4A44;
+  --card-border: #E6E3D9;
+  --placeholder: #E6E3D9;
+  --input-border: #CFCBBF;
+  --dark: #1A1A1A;
+  --soft: #EFEDE4;
+}
+
+@layer base {
+  html {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--bg);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    color: var(--ink);
+    overflow-x: hidden;
+  }
+
+  button, a, input, select, textarea {
+    font-family: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars for horizontal chip strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Design system primitives */
+@layer components {
+  .ds-card {
+    background-color: #FFFFFF;
+    border: 1px solid var(--card-border);
+    border-radius: 16px;
+    padding: 20px;
+  }
+
+  .ds-input {
+    width: 100%;
+    height: 48px;
+    border-radius: 10px;
+    border: 1.5px solid var(--input-border);
+    background-color: #FFFFFF;
+    padding: 0 14px;
+    font-size: 15px;
+    color: var(--ink);
+    transition: border-color 150ms ease;
+  }
+
+  .ds-input::placeholder {
+    color: #6B6A63;
+  }
+
+  .ds-input:focus {
+    outline: none;
+    border-color: var(--primary);
+  }
+
+  .ds-textarea {
+    width: 100%;
+    border-radius: 10px;
+    border: 1.5px solid var(--input-border);
+    background-color: #FFFFFF;
+    padding: 12px 14px;
+    font-size: 15px;
+    color: var(--ink);
+    transition: border-color 150ms ease;
+  }
+
+  .ds-textarea::placeholder {
+    color: #6B6A63;
+  }
+
+  .ds-textarea:focus {
+    outline: none;
+    border-color: var(--primary);
+  }
+
+  .ds-label {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    margin-bottom: 6px;
+  }
+
+  .ds-btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 48px;
+    padding: 0 24px;
+    border-radius: 9999px;
+    background-color: var(--primary);
+    color: #FFFFFF;
+    font-size: 15px;
+    font-weight: 600;
+    border: 2px solid var(--primary);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 150ms ease, opacity 150ms ease;
+  }
+
+  .ds-btn-primary:hover:not(:disabled) {
+    filter: brightness(0.92);
+  }
+
+  .ds-btn-primary:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .ds-btn-outline {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 48px;
+    padding: 0 24px;
+    border-radius: 9999px;
+    background-color: #FFFFFF;
+    color: var(--primary);
+    font-size: 15px;
+    font-weight: 600;
+    border: 2px solid var(--primary);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 150ms ease;
+  }
+
+  .ds-btn-outline:hover:not(:disabled) {
+    background-color: color-mix(in srgb, var(--primary) 6%, #FFFFFF);
+  }
+
+  .ds-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 0 18px;
+    border-radius: 9999px;
+    font-size: 14px;
+    font-weight: 600;
+    border: 1.5px solid var(--card-border);
+    background-color: #FFFFFF;
+    color: var(--ink);
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  }
+
+  .ds-chip-active {
+    background-color: var(--primary);
+    border-color: var(--primary);
+    color: #FFFFFF;
+  }
+
+  .ds-chip-soft {
+    background-color: var(--soft);
+    border-color: transparent;
+    color: var(--ink);
+  }
+
+  /* Status pill badges */
+  .badge-green {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 12px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: #DFEFE9;
+    color: #165B4A;
+    white-space: nowrap;
+  }
+
+  .badge-yellow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 12px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: #FBF0CC;
+    color: #7A5408;
+    white-space: nowrap;
+  }
+
+  .badge-blue {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 12px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: #E2EEFC;
+    color: #1D55A0;
+    white-space: nowrap;
+  }
+
+  .badge-red {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 12px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: #FBE4E4;
+    color: #9E2424;
+    white-space: nowrap;
+  }
+
+  .badge-grey {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 12px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    background-color: #EFEDE4;
+    color: #4A4A44;
+    white-space: nowrap;
+  }
+
+  /* Container matching breakpoints: 16px phone, 24px tablet, 40px desktop, max 1280px */
+  .ds-container {
+    width: 100%;
+    max-width: 1280px;
+    margin-left: auto;
+    margin-right: auto;
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  @media (min-width: 768px) {
+    .ds-container {
+      padding-left: 24px;
+      padding-right: 24px;
+    }
+  }
+
+  @media (min-width: 1280px) {
+    .ds-container {
+      padding-left: 40px;
+      padding-right: 40px;
+    }
+  }
+}
