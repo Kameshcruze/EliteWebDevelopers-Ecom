@@ -7,10 +7,9 @@ export function AdminLoginPage() {
   const { settings, signInAdmin, isSupabaseMode } = useStore();
   const navigate = useNavigate();
 
-  const [email, setEmail] = useState('owner@example.com');
-  const [password, setPassword] = useState('••••••••••••');
+  const [loginId, setLoginId] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [resetNote, setResetNote] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -18,12 +17,12 @@ export function AdminLoginPage() {
     setError(null);
     setSubmitting(true);
     try {
-      const res = await signInAdmin(email, password);
+      const res = await signInAdmin(loginId, password);
       if (!res.ok) {
         setError(res.error || 'Could not sign in.');
         return;
       }
-      if (email.trim().toLowerCase().includes('editor')) {
+      if (res.role === 'editor') {
         navigate('/admin/site-editor');
       } else {
         navigate('/admin');
@@ -57,16 +56,17 @@ export function AdminLoginPage() {
           <h1 className="text-[24px] font-bold text-[var(--ink)]">Admin sign in</h1>
 
           <div>
-            <label htmlFor="admin-email" className="ds-label">
-              Email
+            <label htmlFor="admin-login-id" className="ds-label">
+              Login ID
             </label>
             <input
-              id="admin-email"
-              type="email"
+              id="admin-login-id"
+              type="text"
+              autoComplete="username"
               required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="owner@example.com"
+              value={loginId}
+              onChange={(e) => setLoginId(e.target.value)}
+              placeholder="Email or username"
               className="ds-input"
             />
           </div>
@@ -78,6 +78,7 @@ export function AdminLoginPage() {
             <input
               id="admin-password"
               type="password"
+              autoComplete="current-password"
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -87,25 +88,14 @@ export function AdminLoginPage() {
           </div>
 
           {error && <p className="text-[13px] text-[#9E2424] font-medium">{error}</p>}
-          {resetNote && (
-            <p className="text-[13px] text-[var(--primary)] font-medium">
-              Password reset link sent if this admin email exists.
-            </p>
-          )}
 
           <button type="submit" disabled={submitting} className="ds-btn-primary w-full">
             {submitting ? 'Signing in...' : 'Sign in'}
           </button>
 
-          <div className="text-center pt-1">
-            <button
-              type="button"
-              onClick={() => setResetNote(true)}
-              className="text-[14px] font-semibold text-[var(--primary)] underline cursor-pointer min-h-[44px]"
-            >
-              Forgot password?
-            </button>
-          </div>
+          <p className="text-center pt-1 text-[13px] text-[var(--muted)]">
+            Ask the owner to reset your password
+          </p>
         </form>
 
         <p className="mt-5 text-center text-[13px] text-[var(--muted)]">
@@ -116,7 +106,7 @@ export function AdminLoginPage() {
           <div className="mt-4 flex items-center justify-center gap-3 text-[12px] text-[var(--muted)]">
             <button
               type="button"
-              onClick={() => setEmail('owner@example.com')}
+              onClick={() => setLoginId('owner@example.com')}
               className="underline hover:text-[var(--ink)] cursor-pointer"
             >
               Owner
@@ -124,7 +114,7 @@ export function AdminLoginPage() {
             <span aria-hidden="true">·</span>
             <button
               type="button"
-              onClick={() => setEmail('editor@example.com')}
+              onClick={() => setLoginId('editor@example.com')}
               className="underline hover:text-[var(--ink)] cursor-pointer"
             >
               Editor
@@ -132,7 +122,7 @@ export function AdminLoginPage() {
             <span aria-hidden="true">·</span>
             <button
               type="button"
-              onClick={() => setEmail('staff@example.com')}
+              onClick={() => setLoginId('staff@example.com')}
               className="underline hover:text-[var(--ink)] cursor-pointer"
             >
               Staff

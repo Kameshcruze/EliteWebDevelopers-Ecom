@@ -64,7 +64,16 @@ function RequireAdmin({
     | 'users';
   children: React.ReactElement;
 }) {
-  const { adminUser } = useStore();
+  const { adminUser, adminAuthReady } = useStore();
+  if (!adminAuthReady) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center px-4">
+        <div className="ds-card w-full max-w-[400px] text-center py-8">
+          <p className="text-[15px] font-semibold text-[var(--ink)]">Restoring admin session...</p>
+        </div>
+      </div>
+    );
+  }
   if (!adminUser) {
     return <Navigate to="/admin/login" replace />;
   }

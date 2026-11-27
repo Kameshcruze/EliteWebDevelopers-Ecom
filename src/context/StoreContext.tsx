@@ -1,5 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type {
+  AdminAccount,
+  AdminRole,
   AuditLogEntry,
   Banner,
   CartItem,
@@ -36,6 +38,14 @@ import {
   type SetupStatus,
 } from '../lib/commerce';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import {
+  adminSupabase,
+  clearAdminToken,
+  getAdminToken,
+  isAdminSessionExpiredError,
+  isAdminSupabaseConfigured,
+  setAdminToken,
+} from '../lib/adminSupabase';
 
 const CART_KEY = 'commerce_studio_cart_v1';
 
@@ -166,10 +176,28 @@ interface StoreContextValue {
   signOutCustomer: () => void;
   saveCustomerAddress: (address: DeliveryAddress) => void;
 
-  // Admin session (in-memory for security)
+  // Admin session (custom admin_sessions token in sessionStorage)
   adminUser: Profile | null;
-  signInAdmin: (email: string, password: string, roleOverride?: UserRole) => Promise<{ ok: boolean; error?: string }>;
+  adminAuthReady: boolean;
+  adminAccounts: AdminAccount[];
+  signInAdmin: (
+    loginId: string,
+    password: string,
+    roleOverride?: UserRole
+  ) => Promise<{ ok: boolean; role?: UserRole; error?: string }>;
   signOutAdmin: () => void;
+  handleExpiredAdminSession: () => void;
+  refreshAdminAccounts: () => Promise<void>;
+  createAdminAccount: (
+    loginId: string,
+    fullName: string,
+    role: AdminRole,
+    tempPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  setAdminRole: (adminId: string, role: AdminRole) => Promise<{ ok: boolean; error?: string }>;
+  setAdminActive: (adminId: string, active: boolean) => Promise<{ ok: boolean; error?: string }>;
+  resetAdminPassword: (adminId: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
+  changeMyAdminPassword: (oldPassword: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Site Editor lock state (15-min inactivity timer)
   hasEditorPasswordConfigured: boolean;
@@ -204,7 +232,6 @@ interface StoreContextValue {
   toggleCoupon: (id: string) => Promise<void>;
   createCoupon: (coupon: Omit<Coupon, 'id'>) => Promise<void>;
   toggleBanner: (id: string) => Promise<void>;
-  inviteTeamMember: (email: string, fullName: string, role: UserRole) => Promise<void>;
   revertAuditEntry: (auditId: string) => Promise<void>;
   subscribeNewsletter: (email: string) => Promise<void>;
   submitContactForm: (data: { name: string; mobile: string; email: string; message: string }) => Promise<void>;
@@ -214,7 +241,7 @@ interface StoreContextValue {
     industry: string;
     logoUrl: string | null;
     ownerName: string;
-    ownerEmail: string;
+    ownerLoginId: string;
     ownerPassword: string;
     editorPassword: string;
   }) => Promise<void>;
@@ -248,6 +275,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     created_at: '2026-11-01T00:00:00Z',
   });
   const [adminUser, setAdminUser] = useState<Profile | null>(null);
+  const [adminAuthReady, setAdminAuthReady] = useState<boolean>(
+    () => !isAdminSupabaseConfigured || !getAdminToken()
+  );
+  const [adminAccounts, setAdminAccounts] = useState<AdminAccount[]>(() =>
+    isAdminSupabaseConfigured
+      ? []
+      : DEFAULT_TEAM.filter((m) => m.role !== 'customer').map((m) => ({
+          id: m.id,
+          login_id: m.email.toLowerCase(),
+          full_name: m.full_name,
+          role: m.role as AdminRole,
+          active: true,
+          locked_until: null,
+          created_at: m.created_at,
+          updated_at: m.created_at,
+        }))
+  );
 
   // Database-backed setup_complete state (cached in memory only; never read from localStorage or auth session)
   const [setupStatus, setSetupStatus] = useState<SetupStatus>(() =>
@@ -259,6 +303,168 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   // Site Editor 15-minute inactivity session (in-memory)
   const [editorExpiresAt, setEditorExpiresAt] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  const handleExpiredAdminSession = useCallback(() => {
+    clearAdminToken();
+    setAdminUser(null);
+    setEditorExpiresAt(null);
+    setAdminAccounts([]);
+  }, []);
+
+  const checkAdminError = useCallback(
+    (err: unknown): boolean => {
+      if (isAdminSessionExpiredError(err)) {
+        handleExpiredAdminSession();
+        return true;
+      }
+      return false;
+    },
+    [handleExpiredAdminSession]
+  );
+
+  const hydrateAdminData = useCallback(
+    async (role: UserRole) => {
+      if (!isAdminSupabaseConfigured || !adminSupabase) return;
+
+      const productsPromise = adminSupabase
+        .from('products')
+        .select('*')
+        .order('created_at', { ascending: false });
+      const couponsPromise = adminSupabase.from('coupons').select('*');
+      const bannersPromise = adminSupabase.from('banners').select('*');
+      const ordersPromise =
+        role === 'owner' || role === 'staff'
+          ? adminSupabase.from('orders').select('*').order('created_at', { ascending: false })
+          : Promise.resolve({ data: null, error: null });
+      const auditPromise =
+        role === 'owner'
+          ? adminSupabase
+              .from('audit_log')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(50)
+          : Promise.resolve({ data: null, error: null });
+      const accountsPromise =
+        role === 'owner'
+          ? adminSupabase.rpc('admin_list_accounts')
+          : Promise.resolve({ data: null, error: null });
+
+      const [productsRes, couponsRes, bannersRes, ordersRes, auditRes, accountsRes] =
+        await Promise.all([
+          productsPromise,
+          couponsPromise,
+          bannersPromise,
+          ordersPromise,
+          auditPromise,
+          accountsPromise,
+        ]);
+
+      for (const res of [productsRes, couponsRes, bannersRes, ordersRes, auditRes, accountsRes]) {
+        if (res.error && checkAdminError(res.error)) {
+          return;
+        }
+      }
+
+      if (role === 'owner' && Array.isArray(accountsRes.data)) {
+        setAdminAccounts(accountsRes.data as AdminAccount[]);
+      }
+
+      setState((prev) => ({
+        ...prev,
+        products: productsRes.data ? (productsRes.data as Product[]) : prev.products,
+        coupons: couponsRes.data ? (couponsRes.data as Coupon[]) : prev.coupons,
+        banners: bannersRes.data ? (bannersRes.data as Banner[]) : prev.banners,
+        orders: ordersRes.data
+          ? (ordersRes.data as Record<string, unknown>[]).map((row) => {
+              const totalVal =
+                typeof row.total === 'number'
+                  ? row.total
+                  : row.total !== null && row.total !== undefined
+                    ? Number(row.total)
+                    : null;
+              const createdAt = typeof row.created_at === 'string' ? row.created_at : new Date().toISOString();
+              return {
+                ...(row as unknown as Order),
+                total: totalVal,
+                total_label:
+                  typeof row.total_label === 'string' && row.total_label
+                    ? row.total_label
+                    : totalVal !== null && !Number.isNaN(totalVal)
+                      ? `₹${totalVal.toLocaleString('en-IN')}`
+                      : '₹[amount]',
+                created_label:
+                  typeof row.created_label === 'string' && row.created_label
+                    ? row.created_label
+                    : new Date(createdAt).toLocaleString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      }),
+              };
+            })
+          : prev.orders,
+        auditLog: auditRes.data ? (auditRes.data as AuditLogEntry[]) : prev.auditLog,
+      }));
+    },
+    [checkAdminError]
+  );
+
+  // Restore admin session from sessionStorage token via admin_me on app start
+  useEffect(() => {
+    let cancelled = false;
+    const token = getAdminToken();
+    if (!isAdminSupabaseConfigured || !adminSupabase || !token) {
+      setAdminAuthReady(true);
+      return;
+    }
+
+    (async () => {
+      try {
+        const { data, error } = await adminSupabase.rpc('admin_me');
+        if (cancelled) return;
+
+        const payload = data as {
+          id?: string;
+          login_id?: string;
+          full_name?: string;
+          role?: UserRole;
+          editor_expires_at?: string | null;
+        } | null;
+
+        if (error || !payload?.id || !payload.role) {
+          handleExpiredAdminSession();
+          return;
+        }
+
+        setAdminUser({
+          id: payload.id,
+          email: payload.login_id || '',
+          full_name: payload.full_name || payload.login_id || '',
+          phone: '',
+          role: payload.role,
+          avatar_url: null,
+          created_at: new Date().toISOString(),
+        });
+        if (payload.editor_expires_at) {
+          setEditorExpiresAt(payload.editor_expires_at);
+        }
+        await hydrateAdminData(payload.role);
+      } catch {
+        if (!cancelled) {
+          handleExpiredAdminSession();
+        }
+      } finally {
+        if (!cancelled) {
+          setAdminAuthReady(true);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [handleExpiredAdminSession, hydrateAdminData]);
 
   const retrySetupCheck = useCallback(() => {
     cachedSetupStatus = null;
@@ -623,47 +829,52 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
-  // Admin Auth
+  // Admin Auth (custom admin_accounts + admin_sessions; completely independent of Supabase Auth)
   const signInAdmin = useCallback(
-    async (email: string, password: string, roleOverride?: UserRole) => {
-      const normalized = email.trim().toLowerCase();
-      if (!normalized || password.trim().length < 4) {
-        return { ok: false, error: 'Enter a valid email and password.' };
+    async (loginId: string, password: string, roleOverride?: UserRole) => {
+      const normalized = loginId.trim().toLowerCase();
+      if (!normalized || password.length === 0) {
+        return { ok: false, error: 'Enter your login ID and password.' };
       }
 
-      if (isSupabaseConfigured && supabase) {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: normalized,
-          password,
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { data, error } = await adminSupabase.rpc('admin_login', {
+          p_login_id: normalized,
+          p_password: password,
         });
-        if (error || !data.user) {
-          return { ok: false, error: error?.message || 'Invalid credentials.' };
-        }
-        const { data: profileData } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', data.user.id)
-          .maybeSingle();
-
-        const role = (profileData?.role as UserRole) || 'customer';
-        if (role === 'customer') {
-          await supabase.auth.signOut();
-          return { ok: false, error: 'This account does not have admin permissions.' };
+        if (error) {
+          return { ok: false, error: error.message || 'Invalid login ID or password' };
         }
 
+        const payload = data as {
+          ok?: boolean;
+          error?: string;
+          id?: string;
+          login_id?: string;
+          token?: string;
+          role?: UserRole;
+          full_name?: string;
+        } | null;
+
+        if (!payload?.ok || !payload.token || !payload.role || !payload.id) {
+          return { ok: false, error: payload?.error || 'Invalid login ID or password' };
+        }
+
+        setAdminToken(payload.token);
         setAdminUser({
-          id: data.user.id,
-          email: data.user.email || normalized,
-          full_name: (profileData?.full_name as string) || normalized,
-          phone: (profileData?.phone as string) || '',
-          role,
-          avatar_url: (profileData?.avatar_url as string) || null,
-          created_at: (profileData?.created_at as string) || new Date().toISOString(),
+          id: payload.id,
+          email: payload.login_id || normalized,
+          full_name: payload.full_name || payload.login_id || normalized,
+          phone: '',
+          role: payload.role,
+          avatar_url: null,
+          created_at: new Date().toISOString(),
         });
-        return { ok: true };
+        void hydrateAdminData(payload.role);
+        return { ok: true, role: payload.role };
       }
 
-      // Preview mode sign-in matches seeded team emails or explicit role selection
+      // Preview fallback when Supabase env vars are not configured
       const match = state.team.find((m) => m.email.toLowerCase() === normalized);
       const role: UserRole =
         roleOverride ||
@@ -685,26 +896,166 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           created_at: new Date().toISOString(),
         }
       );
-      return { ok: true };
+      return { ok: true, role };
     },
-    [state.team]
+    [hydrateAdminData, state.team]
   );
 
   const signOutAdmin = useCallback(() => {
-    if (isSupabaseConfigured && supabase) {
-      const client = supabase;
-      void (async () => {
-        try {
-          await client.rpc('lock_editor');
-          await client.auth.signOut();
-        } catch {
-          // ignore sign-out errors
-        }
-      })();
+    if (isAdminSupabaseConfigured && adminSupabase && getAdminToken()) {
+      const client = adminSupabase;
+      void client.rpc('admin_logout').then(
+        () => {},
+        () => {}
+      );
     }
-    setAdminUser(null);
-    setEditorExpiresAt(null);
-  }, []);
+    handleExpiredAdminSession();
+  }, [handleExpiredAdminSession]);
+
+  const refreshAdminAccounts = useCallback(async () => {
+    if (!isAdminSupabaseConfigured || !adminSupabase || adminUser?.role !== 'owner') return;
+    const { data, error } = await adminSupabase.rpc('admin_list_accounts');
+    if (error) {
+      checkAdminError(error);
+      return;
+    }
+    if (Array.isArray(data)) {
+      setAdminAccounts(data as AdminAccount[]);
+    }
+  }, [adminUser?.role, checkAdminError]);
+
+  const createAdminAccount = useCallback(
+    async (loginId: string, fullName: string, role: AdminRole, tempPassword: string) => {
+      const normalized = loginId.trim().toLowerCase();
+      if (normalized.length < 3) {
+        return { ok: false, error: 'Login ID must be at least 3 characters.' };
+      }
+      if (tempPassword.trim().length < 8) {
+        return { ok: false, error: 'Temporary password must be at least 8 characters.' };
+      }
+
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { data, error } = await adminSupabase.rpc('admin_create_account', {
+          p_login_id: normalized,
+          p_full_name: fullName.trim() || normalized,
+          p_role: role,
+          p_temp_password: tempPassword,
+        });
+        if (error) {
+          checkAdminError(error);
+          return { ok: false, error: error.message || 'Could not create account.' };
+        }
+        if (data) {
+          setAdminAccounts((prev) => [...prev, data as AdminAccount]);
+        } else {
+          await refreshAdminAccounts();
+        }
+        return { ok: true };
+      }
+
+      const now = new Date().toISOString();
+      const created: AdminAccount = {
+        id: `admin-${Date.now()}`,
+        login_id: normalized,
+        full_name: fullName.trim() || normalized,
+        role,
+        active: true,
+        locked_until: null,
+        created_at: now,
+        updated_at: now,
+      };
+      setAdminAccounts((prev) => [...prev, created]);
+      return { ok: true };
+    },
+    [checkAdminError, refreshAdminAccounts]
+  );
+
+  const setAdminRole = useCallback(
+    async (adminId: string, role: AdminRole) => {
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.rpc('admin_set_role', {
+          p_admin_id: adminId,
+          p_role: role,
+        });
+        if (error) {
+          checkAdminError(error);
+          return { ok: false, error: error.message || 'Could not update role.' };
+        }
+      }
+      setAdminAccounts((prev) =>
+        prev.map((acc) =>
+          acc.id === adminId ? { ...acc, role, updated_at: new Date().toISOString() } : acc
+        )
+      );
+      if (adminUser?.id === adminId) {
+        setAdminUser((prev) => (prev ? { ...prev, role } : prev));
+      }
+      return { ok: true };
+    },
+    [adminUser?.id, checkAdminError]
+  );
+
+  const setAdminActive = useCallback(
+    async (adminId: string, active: boolean) => {
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.rpc('admin_set_active', {
+          p_admin_id: adminId,
+          p_active: active,
+        });
+        if (error) {
+          checkAdminError(error);
+          return { ok: false, error: error.message || 'Could not update account status.' };
+        }
+      }
+      setAdminAccounts((prev) =>
+        prev.map((acc) =>
+          acc.id === adminId ? { ...acc, active, updated_at: new Date().toISOString() } : acc
+        )
+      );
+      return { ok: true };
+    },
+    [checkAdminError]
+  );
+
+  const resetAdminPassword = useCallback(
+    async (adminId: string, newPassword: string) => {
+      if (newPassword.trim().length < 8) {
+        return { ok: false, error: 'New password must be at least 8 characters.' };
+      }
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.rpc('admin_reset_password', {
+          p_admin_id: adminId,
+          p_new_password: newPassword,
+        });
+        if (error) {
+          checkAdminError(error);
+          return { ok: false, error: error.message || 'Could not reset password.' };
+        }
+      }
+      return { ok: true };
+    },
+    [checkAdminError]
+  );
+
+  const changeMyAdminPassword = useCallback(
+    async (oldPassword: string, newPassword: string) => {
+      if (newPassword.trim().length < 8) {
+        return { ok: false, error: 'New password must be at least 8 characters.' };
+      }
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.rpc('admin_change_my_password', {
+          p_old_password: oldPassword,
+          p_new_password: newPassword,
+        });
+        if (error) {
+          checkAdminError(error);
+          return { ok: false, error: error.message || 'Could not change password.' };
+        }
+      }
+      return { ok: true };
+    },
+    [checkAdminError]
+  );
 
   // Site Editor Lock / Unlock (15-min inactivity)
   const unlockEditor = useCallback(
@@ -716,9 +1067,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: 'Enter the editor password.' };
       }
 
-      if (isSupabaseConfigured && supabase) {
-        const { data, error } = await supabase.rpc('unlock_editor', { p_password: password });
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { data, error } = await adminSupabase.rpc('unlock_editor', { p_password: password });
         if (error) {
+          checkAdminError(error);
           return { ok: false, error: error.message || 'Incorrect editor password.' };
         }
         const expires = (data as { expires_at?: string })?.expires_at || new Date(Date.now() + 15 * 60000).toISOString();
@@ -743,25 +1095,31 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setNowTick(Date.now());
       return { ok: true };
     },
-    [adminUser, state.editorPasswordHash]
+    [adminUser, checkAdminError, state.editorPasswordHash]
   );
 
   const lockEditor = useCallback(async () => {
-    if (isSupabaseConfigured && supabase) {
-      await supabase.rpc('lock_editor');
+    if (isAdminSupabaseConfigured && adminSupabase) {
+      const { error } = await adminSupabase.rpc('lock_editor');
+      if (error) checkAdminError(error);
     }
     setEditorExpiresAt(null);
-  }, []);
+  }, [checkAdminError]);
 
   const touchEditorActivity = useCallback(() => {
     if (!editorExpiresAt) return;
     const expires = new Date(Date.now() + 15 * 60000).toISOString();
     setEditorExpiresAt(expires);
     setNowTick(Date.now());
-    if (isSupabaseConfigured && supabase) {
-      supabase.rpc('touch_editor_session').then(() => {}, () => {});
+    if (isAdminSupabaseConfigured && adminSupabase) {
+      adminSupabase.rpc('touch_editor_session').then(
+        ({ error }) => {
+          if (error) checkAdminError(error);
+        },
+        () => {}
+      );
     }
-  }, [editorExpiresAt]);
+  }, [checkAdminError, editorExpiresAt]);
 
   const changeEditorPassword = useCallback(
     async (currentPassword: string, newPassword: string) => {
@@ -772,12 +1130,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: 'New password must be at least 6 characters.' };
       }
 
-      if (isSupabaseConfigured && supabase) {
-        const { error } = await supabase.rpc('change_editor_password', {
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.rpc('change_editor_password', {
           p_current_password: currentPassword,
           p_new_password: newPassword,
         });
         if (error) {
+          checkAdminError(error);
           return { ok: false, error: error.message };
         }
         setEditorExpiresAt(null);
@@ -795,7 +1154,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setEditorExpiresAt(null);
       return { ok: true };
     },
-    [adminUser, state.editorPasswordHash]
+    [adminUser, checkAdminError, state.editorPasswordHash]
   );
 
   // Order placement & tracking
@@ -946,8 +1305,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         minute: '2-digit',
       });
 
-      if (isSupabaseConfigured && supabase) {
-        await supabase
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase
           .from('orders')
           .update({
             status,
@@ -955,6 +1314,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...(trackingId !== undefined ? { tracking_id: trackingId } : {}),
           })
           .eq('id', orderId);
+        if (error && checkAdminError(error)) return;
       }
 
       setState((prev) => ({
@@ -974,85 +1334,97 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }),
       }));
     },
-    []
+    [checkAdminError]
   );
 
-  const saveProduct = useCallback(async (product: Product) => {
-    if (isSupabaseConfigured && supabase) {
-      await supabase.from('products').upsert(product);
-    }
-    setState((prev) => {
-      const exists = prev.products.some((p) => p.id === product.id);
-      return {
-        ...prev,
-        products: exists
-          ? prev.products.map((p) => (p.id === product.id ? product : p))
-          : [product, ...prev.products],
-      };
-    });
-  }, []);
-
-  const deleteProduct = useCallback(async (productId: string) => {
-    if (isSupabaseConfigured && supabase) {
-      await supabase.from('products').delete().eq('id', productId);
-    }
-    setState((prev) => ({
-      ...prev,
-      products: prev.products.filter((p) => p.id !== productId),
-    }));
-  }, []);
-
-  const importProductsCsv = useCallback(async (csvText: string) => {
-    const lines = csvText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length < 2) return 0;
-
-    const newProducts: Product[] = [];
-    for (let i = 1; i < lines.length; i += 1) {
-      const cols = lines[i].split(',').map((c) => c.trim());
-      if (!cols[0]) continue;
-      const parsedPrice = cols[1] && !Number.isNaN(Number(cols[1])) ? Number(cols[1]) : null;
-      const parsedStock = cols[3] && !Number.isNaN(Number(cols[3])) ? Number(cols[3]) : 10;
-      newProducts.push({
-        id: `prod-csv-${Date.now()}-${i}`,
-        name: cols[0],
-        slug: `${cols[0].toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${i}`,
-        description: cols[4] || '[Short product description from the admin panel.]',
-        specifications: '',
-        shipping_returns: '',
-        images: [],
-        price: parsedPrice,
-        price_label: parsedPrice !== null ? `₹${parsedPrice.toLocaleString('en-IN')}` : '₹[amount]',
-        mrp: null,
-        mrp_label: '₹[MRP]',
-        sku: cols[2] || `SKU-${i}`,
-        stock: parsedStock,
-        low_stock_threshold: 5,
-        sizes: ['S', 'M', 'L', 'XL'],
-        colors: ['Colour 1', 'Colour 2'],
-        visible: true,
-        featured: false,
-        on_sale: false,
-        category_id: 'cat-1',
-        seo_title: cols[0],
-        meta_description: '',
-        created_at: new Date().toISOString(),
+  const saveProduct = useCallback(
+    async (product: Product) => {
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.from('products').upsert(product);
+        if (error && checkAdminError(error)) return;
+      }
+      setState((prev) => {
+        const exists = prev.products.some((p) => p.id === product.id);
+        return {
+          ...prev,
+          products: exists
+            ? prev.products.map((p) => (p.id === product.id ? product : p))
+            : [product, ...prev.products],
+        };
       });
-    }
+    },
+    [checkAdminError]
+  );
 
-    if (newProducts.length > 0) {
-      if (isSupabaseConfigured && supabase) {
-        await supabase.from('products').insert(newProducts);
+  const deleteProduct = useCallback(
+    async (productId: string) => {
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.from('products').delete().eq('id', productId);
+        if (error && checkAdminError(error)) return;
       }
       setState((prev) => ({
         ...prev,
-        products: [...newProducts, ...prev.products],
+        products: prev.products.filter((p) => p.id !== productId),
       }));
-    }
-    return newProducts.length;
-  }, []);
+    },
+    [checkAdminError]
+  );
+
+  const importProductsCsv = useCallback(
+    async (csvText: string) => {
+      const lines = csvText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (lines.length < 2) return 0;
+
+      const newProducts: Product[] = [];
+      for (let i = 1; i < lines.length; i += 1) {
+        const cols = lines[i].split(',').map((c) => c.trim());
+        if (!cols[0]) continue;
+        const parsedPrice = cols[1] && !Number.isNaN(Number(cols[1])) ? Number(cols[1]) : null;
+        const parsedStock = cols[3] && !Number.isNaN(Number(cols[3])) ? Number(cols[3]) : 10;
+        newProducts.push({
+          id: `prod-csv-${Date.now()}-${i}`,
+          name: cols[0],
+          slug: `${cols[0].toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${i}`,
+          description: cols[4] || '[Short product description from the admin panel.]',
+          specifications: '',
+          shipping_returns: '',
+          images: [],
+          price: parsedPrice,
+          price_label: parsedPrice !== null ? `₹${parsedPrice.toLocaleString('en-IN')}` : '₹[amount]',
+          mrp: null,
+          mrp_label: '₹[MRP]',
+          sku: cols[2] || `SKU-${i}`,
+          stock: parsedStock,
+          low_stock_threshold: 5,
+          sizes: ['S', 'M', 'L', 'XL'],
+          colors: ['Colour 1', 'Colour 2'],
+          visible: true,
+          featured: false,
+          on_sale: false,
+          category_id: 'cat-1',
+          seo_title: cols[0],
+          meta_description: '',
+          created_at: new Date().toISOString(),
+        });
+      }
+
+      if (newProducts.length > 0) {
+        if (isAdminSupabaseConfigured && adminSupabase) {
+          const { error } = await adminSupabase.from('products').insert(newProducts);
+          if (error && checkAdminError(error)) return 0;
+        }
+        setState((prev) => ({
+          ...prev,
+          products: [...newProducts, ...prev.products],
+        }));
+      }
+      return newProducts.length;
+    },
+    [checkAdminError]
+  );
 
   const updateSettings = useCallback(
     async (partial: Partial<SiteSettings>, auditMessage?: string) => {
@@ -1062,10 +1434,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...partial,
         updated_at: new Date().toISOString(),
       };
-      if (isSupabaseConfigured && supabase) {
-        await supabase.from('site_settings').update(partial).eq('id', 'default');
-      }
       const actor = adminUser?.full_name || '[User]';
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase
+          .from('site_settings')
+          .update(partial)
+          .eq('id', 'default');
+        if (error && checkAdminError(error)) return;
+        if (auditMessage) {
+          await adminSupabase.from('audit_log').insert({
+            actor_id: adminUser?.id ?? null,
+            actor_name: actor,
+            action_summary: `${actor} ${auditMessage}`,
+            entity_type: 'site_settings',
+            previous_snapshot: previous,
+          });
+        }
+      }
       setState((prev) => ({
         ...prev,
         settings: next,
@@ -1084,17 +1469,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           : prev.auditLog,
       }));
     },
-    [adminUser, state.settings]
+    [adminUser, checkAdminError, state.settings]
   );
 
   const updateSections = useCallback(
     async (nextSections: HomepageSection[], auditMessage?: string) => {
       const previous = state.sections;
       const normalized = nextSections.map((s, idx) => ({ ...s, sort_order: idx + 1 }));
-      if (isSupabaseConfigured && supabase) {
-        await supabase.from('homepage_sections').upsert(normalized);
-      }
       const actor = adminUser?.full_name || '[User]';
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.from('homepage_sections').upsert(normalized);
+        if (error && checkAdminError(error)) return;
+        if (auditMessage) {
+          await adminSupabase.from('audit_log').insert({
+            actor_id: adminUser?.id ?? null,
+            actor_name: actor,
+            action_summary: `${actor} ${auditMessage}`,
+            entity_type: 'homepage_sections',
+            previous_snapshot: previous,
+          });
+        }
+      }
       setState((prev) => ({
         ...prev,
         sections: normalized,
@@ -1113,16 +1508,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           : prev.auditLog,
       }));
     },
-    [adminUser, state.sections]
+    [adminUser, checkAdminError, state.sections]
   );
 
   const updateMenus = useCallback(
     async (nextMenus: SiteMenu[]) => {
       const previous = state.menus;
-      if (isSupabaseConfigured && supabase) {
-        await supabase.from('menus').upsert(nextMenus);
-      }
       const actor = adminUser?.full_name || '[User]';
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.from('menus').upsert(nextMenus);
+        if (error && checkAdminError(error)) return;
+        await adminSupabase.from('audit_log').insert({
+          actor_id: adminUser?.id ?? null,
+          actor_name: actor,
+          action_summary: `${actor} updated navigation menus`,
+          entity_type: 'menus',
+          previous_snapshot: previous,
+        });
+      }
       setState((prev) => ({
         ...prev,
         menus: nextMenus,
@@ -1139,16 +1542,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ],
       }));
     },
-    [adminUser, state.menus]
+    [adminUser, checkAdminError, state.menus]
   );
 
   const updatePage = useCallback(
     async (page: SitePage) => {
       const previous = state.pages;
-      if (isSupabaseConfigured && supabase) {
-        await supabase.from('pages').upsert(page);
-      }
       const actor = adminUser?.full_name || '[User]';
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.from('pages').upsert(page);
+        if (error && checkAdminError(error)) return;
+        await adminSupabase.from('audit_log').insert({
+          actor_id: adminUser?.id ?? null,
+          actor_name: actor,
+          action_summary: `${actor} updated ${page.title}`,
+          entity_type: 'pages',
+          previous_snapshot: previous,
+        });
+      }
       setState((prev) => ({
         ...prev,
         pages: prev.pages.map((p) => (p.slug === page.slug ? page : p)),
@@ -1165,79 +1576,103 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ],
       }));
     },
-    [adminUser, state.pages]
+    [adminUser, checkAdminError, state.pages]
   );
 
-  const toggleCoupon = useCallback(async (id: string) => {
-    setState((prev) => {
-      const target = prev.coupons.find((c) => c.id === id);
-      if (target && isSupabaseConfigured && supabase) {
-        supabase.from('coupons').update({ active: !target.active }).eq('id', id).then(() => {}, () => {});
+  const toggleCoupon = useCallback(
+    async (id: string) => {
+      const target = state.coupons.find((c) => c.id === id);
+      if (target && isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase
+          .from('coupons')
+          .update({ active: !target.active })
+          .eq('id', id);
+        if (error && checkAdminError(error)) return;
       }
-      return {
+      setState((prev) => ({
         ...prev,
         coupons: prev.coupons.map((c) => (c.id === id ? { ...c, active: !c.active } : c)),
-      };
-    });
-  }, []);
+      }));
+    },
+    [checkAdminError, state.coupons]
+  );
 
-  const createCoupon = useCallback(async (coupon: Omit<Coupon, 'id'>) => {
-    const created: Coupon = { ...coupon, id: `coup-${Date.now()}` };
-    if (isSupabaseConfigured && supabase) {
-      await supabase.from('coupons').insert(created);
-    }
-    setState((prev) => ({ ...prev, coupons: [created, ...prev.coupons] }));
-  }, []);
-
-  const toggleBanner = useCallback(async (id: string) => {
-    setState((prev) => {
-      const target = prev.banners.find((b) => b.id === id);
-      if (target && isSupabaseConfigured && supabase) {
-        supabase.from('banners').update({ active: !target.active }).eq('id', id).then(() => {}, () => {});
+  const createCoupon = useCallback(
+    async (coupon: Omit<Coupon, 'id'>) => {
+      const created: Coupon = { ...coupon, id: `coup-${Date.now()}` };
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase.from('coupons').insert(created);
+        if (error && checkAdminError(error)) return;
       }
-      return {
+      setState((prev) => ({ ...prev, coupons: [created, ...prev.coupons] }));
+    },
+    [checkAdminError]
+  );
+
+  const toggleBanner = useCallback(
+    async (id: string) => {
+      const target = state.banners.find((b) => b.id === id);
+      if (target && isAdminSupabaseConfigured && adminSupabase) {
+        const { error } = await adminSupabase
+          .from('banners')
+          .update({ active: !target.active })
+          .eq('id', id);
+        if (error && checkAdminError(error)) return;
+      }
+      setState((prev) => ({
         ...prev,
         banners: prev.banners.map((b) => (b.id === id ? { ...b, active: !b.active } : b)),
-      };
-    });
-  }, []);
+      }));
+    },
+    [checkAdminError, state.banners]
+  );
 
-  const inviteTeamMember = useCallback(async (email: string, fullName: string, role: UserRole) => {
-    const newMember: Profile = {
-      id: `team-${Date.now()}`,
-      email: email.trim(),
-      full_name: fullName.trim() || email.trim(),
-      phone: '+91 [number]',
-      role,
-      avatar_url: null,
-      created_at: new Date().toISOString(),
-    };
-    setState((prev) => ({
-      ...prev,
-      team: [...prev.team, newMember],
-    }));
-  }, []);
+  const revertAuditEntry = useCallback(
+    async (auditId: string) => {
+      const entry = state.auditLog.find((a) => a.id === auditId);
+      if (!entry || !entry.previous_snapshot) return;
 
-  const revertAuditEntry = useCallback(async (auditId: string) => {
-    setState((prev) => {
-      const entry = prev.auditLog.find((a) => a.id === auditId);
-      if (!entry || !entry.previous_snapshot) return prev;
-      const next = { ...prev };
-      if (entry.entity_type === 'homepage_sections') {
-        next.sections = entry.previous_snapshot as HomepageSection[];
-      } else if (entry.entity_type === 'site_settings') {
-        next.settings = entry.previous_snapshot as SiteSettings;
-      } else if (entry.entity_type === 'menus') {
-        next.menus = entry.previous_snapshot as SiteMenu[];
-      } else if (entry.entity_type === 'pages') {
-        next.pages = entry.previous_snapshot as SitePage[];
+      if (isAdminSupabaseConfigured && adminSupabase) {
+        if (entry.entity_type === 'homepage_sections') {
+          await adminSupabase
+            .from('homepage_sections')
+            .upsert(entry.previous_snapshot as HomepageSection[]);
+        } else if (entry.entity_type === 'site_settings') {
+          await adminSupabase
+            .from('site_settings')
+            .update(entry.previous_snapshot as Partial<SiteSettings>)
+            .eq('id', 'default');
+        } else if (entry.entity_type === 'menus') {
+          await adminSupabase.from('menus').upsert(entry.previous_snapshot as SiteMenu[]);
+        } else if (entry.entity_type === 'pages') {
+          await adminSupabase.from('pages').upsert(entry.previous_snapshot as SitePage[]);
+        }
+        const { error } = await adminSupabase
+          .from('audit_log')
+          .update({ reverted: true })
+          .eq('id', auditId);
+        if (error && checkAdminError(error)) return;
       }
-      next.auditLog = prev.auditLog.map((a) =>
-        a.id === auditId ? { ...a, reverted: true } : a
-      );
-      return next;
-    });
-  }, []);
+
+      setState((prev) => {
+        const next = { ...prev };
+        if (entry.entity_type === 'homepage_sections') {
+          next.sections = entry.previous_snapshot as HomepageSection[];
+        } else if (entry.entity_type === 'site_settings') {
+          next.settings = entry.previous_snapshot as SiteSettings;
+        } else if (entry.entity_type === 'menus') {
+          next.menus = entry.previous_snapshot as SiteMenu[];
+        } else if (entry.entity_type === 'pages') {
+          next.pages = entry.previous_snapshot as SitePage[];
+        }
+        next.auditLog = prev.auditLog.map((a) =>
+          a.id === auditId ? { ...a, reverted: true } : a
+        );
+        return next;
+      });
+    },
+    [checkAdminError, state.auditLog]
+  );
 
   const subscribeNewsletter = useCallback(async (email: string) => {
     const trimmed = email.trim();
@@ -1270,11 +1705,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       industry,
       logoUrl,
       ownerName,
-      ownerEmail,
+      ownerLoginId,
       ownerPassword,
       editorPassword,
     }) => {
-      if (!isSupabaseConfigured || !supabase) {
+      if (!isAdminSupabaseConfigured || !adminSupabase) {
         throw new Error(
           'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY first.'
         );
@@ -1282,74 +1717,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
       const safeName = businessName.trim();
       const safeColor = primaryColor.trim() || '#1F6F5C';
-      const safeEmail = ownerEmail.trim().toLowerCase();
-      const safeOwnerName = ownerName.trim() || safeEmail;
+      const safeLoginId = ownerLoginId.trim().toLowerCase();
+      const safeOwnerName = ownerName.trim() || safeLoginId;
 
-      // 1. Create or authenticate the owner account in Supabase Auth
-      let activeUserId: string | null = null;
-      const signUpRes = await supabase.auth.signUp({
-        email: safeEmail,
-        password: ownerPassword,
-        options: { data: { full_name: safeOwnerName } },
-      });
-
-      if (signUpRes.error) {
-        const msgLower = signUpRes.error.message.toLowerCase();
-        if (msgLower.includes('already') || msgLower.includes('registered') || msgLower.includes('exists')) {
-          const signInRes = await supabase.auth.signInWithPassword({
-            email: safeEmail,
-            password: ownerPassword,
-          });
-          if (signInRes.error || !signInRes.data.session) {
-            throw new Error(
-              signInRes.error?.message ||
-                'An account with this email already exists, but signing in failed. Verify the password and try again.'
-            );
-          }
-          activeUserId = signInRes.data.user.id;
-        } else {
-          throw new Error(signUpRes.error.message);
-        }
-      } else if (signUpRes.data.session?.user) {
-        activeUserId = signUpRes.data.session.user.id;
-      } else {
-        // Either email confirmation is enabled OR the email already exists in Supabase Auth
-        const signInRes = await supabase.auth.signInWithPassword({
-          email: safeEmail,
-          password: ownerPassword,
-        });
-        if (signInRes.error || !signInRes.data.session) {
-          const signInErr = (signInRes.error?.message || '').toLowerCase();
-          const alreadyExists =
-            Array.isArray(signUpRes.data.user?.identities) &&
-            signUpRes.data.user.identities.length === 0;
-
-          if (signInErr.includes('confirm')) {
-            throw new Error(
-              'Owner account created, but Supabase requires email confirmation before signing in. Confirm your email (or disable Confirm email in Supabase Authentication → Providers → Email) and submit again.'
-            );
-          }
-          if (alreadyExists || signInErr.includes('invalid login credentials')) {
-            throw new Error(
-              'An account with this email already exists in Supabase with a different password. Enter that password, use a different email, or delete/reset the user in Supabase Authentication → Users.'
-            );
-          }
-          throw new Error(
-            signInRes.error?.message ||
-              'Unable to sign in to complete setup. Check Supabase Authentication settings and try again.'
-          );
-        }
-        activeUserId = signInRes.data.user.id;
-      }
-
-      // 2. Save branding, owner profile, hashed editor password, and setup_complete = true strictly via complete_setup RPC
-      const { data, error } = await supabase.rpc('complete_setup', {
+      // 1. Save branding, owner account (bcrypt in admin_accounts), hashed editor password,
+      //    and setup_complete = true strictly via complete_setup RPC (no Supabase Auth needed)
+      const { data, error } = await adminSupabase.rpc('complete_setup', {
         p_business_name: safeName,
         p_primary_color: safeColor,
         p_industry: industry.trim(),
         p_logo_url: logoUrl,
+        p_owner_login_id: safeLoginId,
         p_owner_name: safeOwnerName,
-        p_owner_email: safeEmail,
+        p_owner_password: ownerPassword,
         p_editor_password: editorPassword,
       });
 
@@ -1358,18 +1738,44 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         throw new Error(error.message || 'Unable to complete store setup.');
       }
 
+      // 2. Sign the newly created owner in immediately via admin_login
+      const { data: loginData, error: loginError } = await adminSupabase.rpc('admin_login', {
+        p_login_id: safeLoginId,
+        p_password: ownerPassword,
+      });
+
+      const loginPayload = loginData as {
+        ok?: boolean;
+        error?: string;
+        id?: string;
+        login_id?: string;
+        token?: string;
+        role?: UserRole;
+        full_name?: string;
+      } | null;
+
+      if (loginError || !loginPayload?.ok || !loginPayload.token) {
+        throw new Error(
+          loginError?.message ||
+            loginPayload?.error ||
+            'Store setup succeeded, but signing into the owner account failed. Please sign in at /admin/login.'
+        );
+      }
+
+      setAdminToken(loginPayload.token);
+
       const result = (data ?? {}) as {
         owner_id?: string;
-        owner_email?: string;
+        login_id?: string;
         owner_name?: string;
         business_name?: string;
       };
 
       const ownerProfile: Profile = {
-        id: result.owner_id || activeUserId || `owner-${Date.now()}`,
-        email: result.owner_email || safeEmail,
-        full_name: result.owner_name || safeOwnerName,
-        phone: '+91 [number]',
+        id: loginPayload.id || result.owner_id || `owner-${Date.now()}`,
+        email: loginPayload.login_id || result.login_id || safeLoginId,
+        full_name: loginPayload.full_name || result.owner_name || safeOwnerName,
+        phone: '',
         role: 'owner',
         avatar_url: null,
         created_at: new Date().toISOString(),
@@ -1395,12 +1801,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         pages: prev.pages.map((p) =>
           p.slug === 'about' ? { ...p, title: `About ${result.business_name || safeName}` } : p
         ),
-        team: [ownerProfile, ...prev.team.filter((m) => m.role !== 'owner')],
       }));
 
       setAdminUser(ownerProfile);
+      setAdminAuthReady(true);
+      void hydrateAdminData('owner');
     },
-    []
+    [hydrateAdminData]
   );
 
   const value = useMemo<StoreContextValue>(
@@ -1436,9 +1843,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       signOutCustomer,
       saveCustomerAddress,
       adminUser,
+      adminAuthReady,
+      adminAccounts,
       signInAdmin,
       signOutAdmin,
-      hasEditorPasswordConfigured: isSupabaseConfigured || Boolean(state.editorPasswordHash),
+      handleExpiredAdminSession,
+      refreshAdminAccounts,
+      createAdminAccount,
+      setAdminRole,
+      setAdminActive,
+      resetAdminPassword,
+      changeMyAdminPassword,
+      hasEditorPasswordConfigured: isAdminSupabaseConfigured || Boolean(state.editorPasswordHash),
       editorUnlocked,
       editorMinutesLeft,
       unlockEditor,
@@ -1458,7 +1874,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       toggleCoupon,
       createCoupon,
       toggleBanner,
-      inviteTeamMember,
       revertAuditEntry,
       subscribeNewsletter,
       submitContactForm,
@@ -1485,8 +1900,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       signOutCustomer,
       saveCustomerAddress,
       adminUser,
+      adminAuthReady,
+      adminAccounts,
       signInAdmin,
       signOutAdmin,
+      handleExpiredAdminSession,
+      refreshAdminAccounts,
+      createAdminAccount,
+      setAdminRole,
+      setAdminActive,
+      resetAdminPassword,
+      changeMyAdminPassword,
       editorUnlocked,
       editorMinutesLeft,
       unlockEditor,
@@ -1506,7 +1930,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       toggleCoupon,
       createCoupon,
       toggleBanner,
-      inviteTeamMember,
       revertAuditEntry,
       subscribeNewsletter,
       submitContactForm,

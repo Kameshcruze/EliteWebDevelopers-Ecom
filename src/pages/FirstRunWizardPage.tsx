@@ -15,7 +15,7 @@ export function FirstRunWizardPage() {
   const [primaryColor, setPrimaryColor] = useState('#1F6F5C');
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
   const [ownerName, setOwnerName] = useState('');
-  const [ownerEmail, setOwnerEmail] = useState('');
+  const [ownerLoginId, setOwnerLoginId] = useState('');
   const [ownerPassword, setOwnerPassword] = useState('');
   const [editorPassword, setEditorPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -41,12 +41,12 @@ export function FirstRunWizardPage() {
       setError('Enter your business name.');
       return;
     }
-    if (!ownerEmail.trim() || !ownerEmail.includes('@')) {
-      setError('Enter a valid owner email address.');
+    if (ownerLoginId.trim().length < 3) {
+      setError('Owner login ID must be at least 3 characters (email or username).');
       return;
     }
-    if (ownerPassword.trim().length < 6) {
-      setError('Owner password must be at least 6 characters.');
+    if (ownerPassword.trim().length < 8) {
+      setError('Owner password must be at least 8 characters.');
       return;
     }
     if (editorPassword.trim().length < 6) {
@@ -63,7 +63,7 @@ export function FirstRunWizardPage() {
         industry,
         logoUrl,
         ownerName,
-        ownerEmail,
+        ownerLoginId,
         ownerPassword,
         editorPassword,
       });
@@ -210,15 +210,16 @@ export function FirstRunWizardPage() {
               </div>
 
               <div>
-                <label htmlFor="wiz-owner-email" className="ds-label">
-                  Owner email
+                <label htmlFor="wiz-owner-login" className="ds-label">
+                  Owner login ID
                 </label>
                 <input
-                  id="wiz-owner-email"
-                  type="email"
-                  value={ownerEmail}
-                  onChange={(e) => setOwnerEmail(e.target.value)}
-                  placeholder="owner@example.com"
+                  id="wiz-owner-login"
+                  type="text"
+                  autoComplete="username"
+                  value={ownerLoginId}
+                  onChange={(e) => setOwnerLoginId(e.target.value)}
+                  placeholder="owner or owner@example.com"
                   className="ds-input"
                 />
               </div>
@@ -230,9 +231,10 @@ export function FirstRunWizardPage() {
                 <input
                   id="wiz-owner-pass"
                   type="password"
+                  autoComplete="new-password"
                   value={ownerPassword}
                   onChange={(e) => setOwnerPassword(e.target.value)}
-                  placeholder="At least 6 characters"
+                  placeholder="At least 8 characters"
                   className="ds-input"
                 />
               </div>

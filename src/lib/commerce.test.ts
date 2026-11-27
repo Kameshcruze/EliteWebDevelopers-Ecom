@@ -244,3 +244,16 @@ test('getSetupRouteDecision blocks /setup after completion and never redirects t
   assert.equal(getSetupRouteDecision('complete', '/admin'), 'render_app');
 });
 
+test('isAdminSessionExpiredError detects invalid/expired admin session errors without false positives', async () => {
+  const { isAdminSessionExpiredError } = await import('./adminSupabase');
+
+  assert.equal(isAdminSessionExpiredError({ message: 'Invalid or expired admin session' }), true);
+  assert.equal(isAdminSessionExpiredError('Admin authentication required'), true);
+  assert.equal(isAdminSessionExpiredError({ message: 'Session expired' }), true);
+
+  assert.equal(isAdminSessionExpiredError({ message: 'Invalid editor password' }), false);
+  assert.equal(isAdminSessionExpiredError({ message: 'new row violates row-level security policy' }), false);
+  assert.equal(isAdminSessionExpiredError(null), false);
+});
+
+

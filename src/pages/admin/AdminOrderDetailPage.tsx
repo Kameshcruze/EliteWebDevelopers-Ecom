@@ -9,7 +9,11 @@ import {
   getOrderStatusMeta,
   type WhatsAppTemplateKey,
 } from '../../lib/commerce';
-import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+import {
+  adminSupabase,
+  isAdminSessionExpiredError,
+  isAdminSupabaseConfigured,
+} from '../../lib/adminSupabase';
 import type { OrderStatus } from '../../types';
 
 const WA_TEMPLATES: { key: WhatsAppTemplateKey; label: string }[] = [
@@ -21,7 +25,7 @@ const WA_TEMPLATES: { key: WhatsAppTemplateKey; label: string }[] = [
 
 export function AdminOrderDetailPage() {
   const { id } = useParams();
-  const { orders, settings, updateOrderStatus } = useStore();
+  const { orders, settings, updateOrderStatus, handleExpiredAdminSession } = useStore();
 
   const order = orders.find((o) => o.id === id) || orders[0];
 
@@ -46,25 +50,35 @@ export function AdminOrderDetailPage() {
     setWaMessage(buildWhatsAppTemplate(activeTemplate, order, settings.business_name));
   }, [order?.id, order?.status]);
 
-  // Fetch short-lived signed URL for private payment-proofs bucket when Supabase is configured
+  // Fetch short-lived signed URL via get_payment_proof_url Edge Function (validates x-admin-token server-side)
   useEffect(() => {
-    if (!order?.payment_proof_path || !isSupabaseConfigured || !supabase) {
+    if (!order?.payment_proof_path || !isAdminSupabaseConfigured || !adminSupabase) {
       setSignedProofUrl(order?.payment_proof_preview_url ?? null);
       return;
     }
     let cancelled = false;
-    supabase.storage
-      .from('payment-proofs')
-      .createSignedUrl(order.payment_proof_path, 300)
-      .then(({ data }) => {
-        if (!cancelled && data?.signedUrl) {
-          setSignedProofUrl(data.signedUrl);
+    adminSupabase.functions
+      .invoke('get_payment_proof_url', {
+        body: { path: order.payment_proof_path },
+      })
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error) {
+          const status = (error as { context?: { status?: number } })?.context?.status;
+          if (status === 401 || isAdminSessionExpiredError(error)) {
+            handleExpiredAdminSession();
+          }
+          return;
+        }
+        const signedUrl = (data as { signedUrl?: string } | null)?.signedUrl;
+        if (signedUrl) {
+          setSignedProofUrl(signedUrl);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [order?.payment_proof_path, order?.payment_proof_preview_url]);
+  }, [order?.payment_proof_path, order?.payment_proof_preview_url, handleExpiredAdminSession]);
 
   if (!order) {
     return (

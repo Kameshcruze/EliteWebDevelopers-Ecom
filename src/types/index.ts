@@ -1,5 +1,18 @@
 export type UserRole = 'owner' | 'editor' | 'staff' | 'customer';
 
+export type AdminRole = 'owner' | 'editor' | 'staff';
+
+export interface AdminAccount {
+  id: string;
+  login_id: string;
+  full_name: string;
+  role: AdminRole;
+  active: boolean;
+  locked_until: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export type OrderStatus =
   | 'awaiting_verification'
   | 'paid'

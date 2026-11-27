@@ -3,7 +3,7 @@
 -- Complete Supabase PostgreSQL Schema, RLS Policies, Storage Buckets, RPCs, Seed
 -- ============================================================================
 
-create extension if not exists pgcrypto;
+create extension if not exists pgcrypto with schema extensions;
 
 -- 1. ENUMS
 do $$ begin
@@ -225,9 +225,38 @@ create table if not exists public.banners (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.admin_accounts (
+  id uuid primary key default gen_random_uuid(),
+  login_id text unique not null,
+  full_name text not null default '',
+  role public.user_role not null check (role in ('owner', 'editor', 'staff')),
+  password_hash text not null,
+  active boolean not null default true,
+  failed_attempts integer not null default 0,
+  locked_until timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint admin_accounts_login_id_normalized
+    check (login_id = lower(trim(login_id)) and length(login_id) > 0)
+);
+
+create table if not exists public.admin_sessions (
+  id uuid primary key default gen_random_uuid(),
+  admin_id uuid not null references public.admin_accounts(id) on delete cascade,
+  token_hash text unique not null,
+  created_at timestamptz not null default now(),
+  last_seen_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '12 hours'),
+  revoked boolean not null default false
+);
+
+create index if not exists admin_sessions_admin_id_idx
+  on public.admin_sessions (admin_id);
+
 create table if not exists public.editor_sessions (
   id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references auth.users(id) on delete cascade,
+  admin_id uuid references public.admin_accounts(id) on delete cascade,
+  user_id uuid,
   last_activity_at timestamptz not null default now(),
   expires_at timestamptz not null default (now() + interval '15 minutes'),
   created_at timestamptz not null default now()
@@ -235,7 +264,7 @@ create table if not exists public.editor_sessions (
 
 create table if not exists public.audit_log (
   id uuid primary key default gen_random_uuid(),
-  actor_id uuid references auth.users(id) on delete set null,
+  actor_id uuid,
   actor_name text not null default '[User]',
   action_summary text not null,
   entity_type text not null,
@@ -246,14 +275,95 @@ create table if not exists public.audit_log (
 
 -- 3. HELPER FUNCTIONS FOR RLS
 
-create or replace function public.current_user_role()
-returns public.user_role
-language sql
+create or replace function public.current_admin_id()
+returns uuid
+language plpgsql
 stable
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
-  select role from public.profiles where id = auth.uid();
+declare
+  v_headers_raw text;
+  v_token text;
+  v_token_hash text;
+  v_admin_id uuid;
+begin
+  v_headers_raw := current_setting('request.headers', true);
+  if v_headers_raw is null or length(trim(v_headers_raw)) = 0 then
+    return null;
+  end if;
+
+  begin
+    v_token := nullif(trim(v_headers_raw::json ->> 'x-admin-token'), '');
+  exception when others then
+    return null;
+  end;
+
+  if v_token is null then
+    return null;
+  end if;
+
+  v_token_hash := encode(extensions.digest(convert_to(v_token, 'utf8'), 'sha256'), 'hex');
+
+  select s.admin_id into v_admin_id
+  from public.admin_sessions s
+  join public.admin_accounts a on a.id = s.admin_id
+  where s.token_hash = v_token_hash
+    and s.revoked = false
+    and s.expires_at > now()
+    and a.active = true
+  limit 1;
+
+  return v_admin_id;
+end;
+$$;
+
+create or replace function public.current_admin_role()
+returns public.user_role
+language plpgsql
+stable
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_admin_id uuid;
+  v_role public.user_role;
+begin
+  v_admin_id := public.current_admin_id();
+  if v_admin_id is null then
+    return null;
+  end if;
+
+  select a.role into v_role
+  from public.admin_accounts a
+  where a.id = v_admin_id
+    and a.active = true;
+
+  return v_role;
+end;
+$$;
+
+create or replace function public.current_user_role()
+returns public.user_role
+language plpgsql
+stable
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_admin_role public.user_role;
+begin
+  v_admin_role := public.current_admin_role();
+  if v_admin_role is not null then
+    return v_admin_role;
+  end if;
+
+  if auth.uid() is not null then
+    return 'customer'::public.user_role;
+  end if;
+
+  return null;
+end;
 $$;
 
 create or replace function public.has_active_editor_session()
@@ -261,16 +371,16 @@ returns boolean
 language sql
 stable
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
-  select exists (
-    select 1
-    from public.editor_sessions es
-    join public.profiles p on p.id = es.user_id
-    where es.user_id = auth.uid()
-      and p.role in ('owner', 'editor')
-      and es.expires_at > now()
-  );
+  select
+    public.current_admin_role() in ('owner', 'editor')
+    and exists (
+      select 1
+      from public.editor_sessions es
+      where es.admin_id = public.current_admin_id()
+        and es.expires_at > now()
+    );
 $$;
 
 -- 4. ROW LEVEL SECURITY (RLS)
@@ -278,6 +388,8 @@ $$;
 alter table public.profiles enable row level security;
 alter table public.site_settings enable row level security;
 alter table public.editor_credentials enable row level security;
+alter table public.admin_accounts enable row level security;
+alter table public.admin_sessions enable row level security;
 alter table public.pages enable row level security;
 alter table public.homepage_sections enable row level security;
 alter table public.menus enable row level security;
@@ -289,15 +401,17 @@ alter table public.banners enable row level security;
 alter table public.editor_sessions enable row level security;
 alter table public.audit_log enable row level security;
 
--- Lock down private editor_credentials table so no public or client role can ever read/write it directly
+-- Lock down private tables so no public or client role can ever read/write them directly
 revoke all on table public.editor_credentials from public, anon, authenticated;
+revoke all on table public.admin_accounts from public, anon, authenticated;
+revoke all on table public.admin_sessions from public, anon, authenticated;
 
--- Auto-create customer profile on auth signup
+-- Auto-create customer profile on auth signup (customers only)
 create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 begin
   insert into public.profiles (id, email, full_name, role)
@@ -355,7 +469,7 @@ using (
 drop policy if exists "Owner or unlocked editor updates site settings" on public.site_settings;
 create policy "Owner or unlocked editor updates site settings"
 on public.site_settings for update
-to authenticated
+to anon, authenticated
 using (
   id = 'default'
   and (
@@ -442,10 +556,10 @@ create policy "Owner manages banners" on public.banners for all
 using (public.current_user_role() = 'owner')
 with check (public.current_user_role() = 'owner');
 
--- Editor Sessions: User reads own sessions only (created via unlock_editor RPC)
+-- Editor Sessions: Admin reads own sessions only (created via unlock_editor RPC)
 drop policy if exists "Users read own editor sessions" on public.editor_sessions;
 create policy "Users read own editor sessions" on public.editor_sessions for select
-using (user_id = auth.uid());
+using (admin_id = public.current_admin_id());
 
 -- Audit Log: Owner reads & updates; authenticated admin/editor inserts
 drop policy if exists "Owner reads audit log" on public.audit_log;
@@ -458,6 +572,23 @@ drop policy if exists "Owner updates audit log" on public.audit_log;
 create policy "Owner updates audit log" on public.audit_log for update
 using (public.current_user_role() = 'owner');
 
+-- Table-level grants for anon/authenticated (row-level policies enforce all access rules)
+grant select, insert, update, delete on
+  public.site_settings,
+  public.pages,
+  public.homepage_sections,
+  public.menus,
+  public.categories,
+  public.products,
+  public.orders,
+  public.coupons,
+  public.banners,
+  public.audit_log,
+  public.profiles
+to anon, authenticated;
+
+grant select on public.editor_sessions to anon, authenticated;
+
 -- 5. RPC FUNCTIONS
 
 -- Unlock Site Editor with server-side bcrypt verification (pgcrypto)
@@ -465,33 +596,36 @@ create or replace function public.unlock_editor(p_password text)
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
+  v_admin_id uuid;
   v_role public.user_role;
   v_hash text;
   v_session_id uuid;
   v_expires timestamptz;
 begin
-  if auth.uid() is null then
-    raise exception 'Authentication required';
+  v_admin_id := public.current_admin_id();
+  v_role := public.current_admin_role();
+
+  if v_admin_id is null or v_role is null then
+    raise exception 'Invalid or expired admin session';
   end if;
 
-  select role into v_role from public.profiles where id = auth.uid();
   if v_role not in ('owner', 'editor') then
     raise exception 'Only Owner and Editor roles can unlock the Site Editor';
   end if;
 
   select password_hash into v_hash from public.editor_credentials where id = 'default';
-  if v_hash is null or crypt(p_password, v_hash) <> v_hash then
+  if v_hash is null or extensions.crypt(coalesce(p_password, ''), v_hash) <> v_hash then
     raise exception 'Invalid editor password';
   end if;
 
-  delete from public.editor_sessions where user_id = auth.uid();
+  delete from public.editor_sessions where admin_id = v_admin_id;
 
   v_expires := now() + interval '15 minutes';
-  insert into public.editor_sessions (user_id, last_activity_at, expires_at)
-  values (auth.uid(), now(), v_expires)
+  insert into public.editor_sessions (admin_id, user_id, last_activity_at, expires_at)
+  values (v_admin_id, null, now(), v_expires)
   returning id into v_session_id;
 
   return jsonb_build_object(
@@ -506,15 +640,21 @@ create or replace function public.touch_editor_session()
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
+  v_admin_id uuid;
   v_expires timestamptz;
 begin
+  v_admin_id := public.current_admin_id();
+  if v_admin_id is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
   v_expires := now() + interval '15 minutes';
   update public.editor_sessions
   set last_activity_at = now(), expires_at = v_expires
-  where user_id = auth.uid() and expires_at > now();
+  where admin_id = v_admin_id and expires_at > now();
 
   if not found then
     return jsonb_build_object('unlocked', false);
@@ -529,10 +669,17 @@ create or replace function public.lock_editor()
 returns void
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
+declare
+  v_admin_id uuid;
 begin
-  delete from public.editor_sessions where user_id = auth.uid();
+  v_admin_id := public.current_admin_id();
+  if v_admin_id is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  delete from public.editor_sessions where admin_id = v_admin_id;
 end;
 $$;
 
@@ -541,32 +688,515 @@ create or replace function public.change_editor_password(p_current_password text
 returns void
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_hash text;
 begin
-  if public.current_user_role() <> 'owner' then
+  if public.current_admin_role() is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  if public.current_admin_role() <> 'owner' then
     raise exception 'Only the Owner can change the editor password';
   end if;
 
-  if length(trim(p_new_password)) < 6 then
+  if length(trim(coalesce(p_new_password, ''))) < 6 then
     raise exception 'New password must be at least 6 characters';
   end if;
 
   select password_hash into v_hash from public.editor_credentials where id = 'default';
-  if v_hash is not null and crypt(p_current_password, v_hash) <> v_hash then
+  if v_hash is not null and extensions.crypt(coalesce(p_current_password, ''), v_hash) <> v_hash then
     raise exception 'Current password is incorrect';
   end if;
 
   insert into public.editor_credentials (id, password_hash, updated_at)
-  values ('default', crypt(p_new_password, gen_salt('bf', 10)), now())
+  values ('default', extensions.crypt(p_new_password, extensions.gen_salt('bf', 10)), now())
   on conflict (id) do update
     set password_hash = excluded.password_hash,
         updated_at = now();
 
-  -- Force re-unlock on all active editor sessions
   delete from public.editor_sessions;
+end;
+$$;
+
+-- Custom Admin Authentication & Account Management RPCs
+create or replace function public.admin_login(p_login_id text, p_password text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_login text;
+  v_acc public.admin_accounts%rowtype;
+  v_next_attempts integer;
+  v_token text;
+  v_token_hash text;
+  v_expires timestamptz;
+begin
+  v_login := lower(trim(coalesce(p_login_id, '')));
+  if length(v_login) = 0 or length(coalesce(p_password, '')) = 0 then
+    return jsonb_build_object('ok', false, 'error', 'Invalid login ID or password');
+  end if;
+
+  select * into v_acc
+  from public.admin_accounts
+  where login_id = v_login
+  limit 1;
+
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Invalid login ID or password');
+  end if;
+
+  if not v_acc.active then
+    return jsonb_build_object('ok', false, 'error', 'Account is deactivated. Ask the owner for help.');
+  end if;
+
+  if v_acc.locked_until is not null and v_acc.locked_until > now() then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'Too many failed attempts. Account is locked for 15 minutes.'
+    );
+  end if;
+
+  if extensions.crypt(p_password, v_acc.password_hash) <> v_acc.password_hash then
+    v_next_attempts := v_acc.failed_attempts + 1;
+    if v_next_attempts >= 5 then
+      update public.admin_accounts
+      set failed_attempts = v_next_attempts,
+          locked_until = now() + interval '15 minutes',
+          updated_at = now()
+      where id = v_acc.id;
+    else
+      update public.admin_accounts
+      set failed_attempts = v_next_attempts,
+          updated_at = now()
+      where id = v_acc.id;
+    end if;
+
+    return jsonb_build_object('ok', false, 'error', 'Invalid login ID or password');
+  end if;
+
+  update public.admin_accounts
+  set failed_attempts = 0,
+      locked_until = null,
+      updated_at = now()
+  where id = v_acc.id;
+
+  v_token := encode(extensions.gen_random_bytes(32), 'hex');
+  v_token_hash := encode(extensions.digest(convert_to(v_token, 'utf8'), 'sha256'), 'hex');
+  v_expires := now() + interval '12 hours';
+
+  insert into public.admin_sessions (admin_id, token_hash, created_at, last_seen_at, expires_at, revoked)
+  values (v_acc.id, v_token_hash, now(), now(), v_expires, false);
+
+  return jsonb_build_object(
+    'ok', true,
+    'id', v_acc.id,
+    'login_id', v_acc.login_id,
+    'token', v_token,
+    'expires_at', v_expires,
+    'role', v_acc.role,
+    'full_name', v_acc.full_name
+  );
+end;
+$$;
+
+create or replace function public.admin_logout()
+returns void
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_headers_raw text;
+  v_token text;
+  v_token_hash text;
+  v_admin_id uuid;
+begin
+  v_headers_raw := current_setting('request.headers', true);
+  if v_headers_raw is null then
+    return;
+  end if;
+
+  begin
+    v_token := nullif(trim(v_headers_raw::json ->> 'x-admin-token'), '');
+  exception when others then
+    return;
+  end;
+
+  if v_token is null then
+    return;
+  end if;
+
+  v_token_hash := encode(extensions.digest(convert_to(v_token, 'utf8'), 'sha256'), 'hex');
+
+  update public.admin_sessions
+  set revoked = true
+  where token_hash = v_token_hash
+  returning admin_id into v_admin_id;
+
+  if v_admin_id is not null then
+    delete from public.editor_sessions where admin_id = v_admin_id;
+  end if;
+end;
+$$;
+
+create or replace function public.admin_me()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_headers_raw text;
+  v_token text;
+  v_token_hash text;
+  v_session_id uuid;
+  v_expires timestamptz;
+  v_acc public.admin_accounts%rowtype;
+  v_editor_expires timestamptz;
+begin
+  v_headers_raw := current_setting('request.headers', true);
+  if v_headers_raw is null or length(trim(v_headers_raw)) = 0 then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  begin
+    v_token := nullif(trim(v_headers_raw::json ->> 'x-admin-token'), '');
+  exception when others then
+    raise exception 'Invalid or expired admin session';
+  end;
+
+  if v_token is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  v_token_hash := encode(extensions.digest(convert_to(v_token, 'utf8'), 'sha256'), 'hex');
+
+  select s.id, s.expires_at, a.*
+  into v_session_id, v_expires, v_acc
+  from public.admin_sessions s
+  join public.admin_accounts a on a.id = s.admin_id
+  where s.token_hash = v_token_hash
+    and s.revoked = false
+    and s.expires_at > now()
+    and a.active = true
+  limit 1;
+
+  if not found then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  update public.admin_sessions
+  set last_seen_at = now()
+  where id = v_session_id;
+
+  select es.expires_at into v_editor_expires
+  from public.editor_sessions es
+  where es.admin_id = v_acc.id
+    and es.expires_at > now()
+  order by es.expires_at desc
+  limit 1;
+
+  return jsonb_build_object(
+    'id', v_acc.id,
+    'login_id', v_acc.login_id,
+    'full_name', v_acc.full_name,
+    'role', v_acc.role,
+    'expires_at', v_expires,
+    'editor_expires_at', v_editor_expires
+  );
+end;
+$$;
+
+create or replace function public.admin_change_my_password(p_old_password text, p_new_password text)
+returns void
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_admin_id uuid;
+  v_hash text;
+  v_token text;
+  v_token_hash text;
+begin
+  v_admin_id := public.current_admin_id();
+  if v_admin_id is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  if length(trim(coalesce(p_new_password, ''))) < 8 then
+    raise exception 'New password must be at least 8 characters';
+  end if;
+
+  select password_hash into v_hash
+  from public.admin_accounts
+  where id = v_admin_id and active = true;
+
+  if v_hash is null or extensions.crypt(coalesce(p_old_password, ''), v_hash) <> v_hash then
+    raise exception 'Current password is incorrect';
+  end if;
+
+  update public.admin_accounts
+  set password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf', 10)),
+      updated_at = now()
+  where id = v_admin_id;
+
+  begin
+    v_token := nullif(trim(current_setting('request.headers', true)::json ->> 'x-admin-token'), '');
+    if v_token is not null then
+      v_token_hash := encode(extensions.digest(convert_to(v_token, 'utf8'), 'sha256'), 'hex');
+      update public.admin_sessions
+      set revoked = true
+      where admin_id = v_admin_id and token_hash <> v_token_hash;
+    end if;
+  exception when others then
+    null;
+  end;
+end;
+$$;
+
+create or replace function public.admin_list_accounts()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_result jsonb;
+begin
+  if public.current_admin_role() is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  if public.current_admin_role() <> 'owner' then
+    raise exception 'Only the Owner can view admin accounts';
+  end if;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', a.id,
+        'login_id', a.login_id,
+        'full_name', a.full_name,
+        'role', a.role,
+        'active', a.active,
+        'locked_until', a.locked_until,
+        'created_at', a.created_at,
+        'updated_at', a.updated_at
+      )
+      order by
+        case a.role when 'owner' then 1 when 'editor' then 2 else 3 end,
+        a.created_at asc
+    ),
+    '[]'::jsonb
+  )
+  into v_result
+  from public.admin_accounts a;
+
+  return v_result;
+end;
+$$;
+
+create or replace function public.admin_create_account(
+  p_login_id text,
+  p_full_name text,
+  p_role public.user_role,
+  p_temp_password text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_login text;
+  v_name text;
+  v_created public.admin_accounts%rowtype;
+begin
+  if public.current_admin_role() is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  if public.current_admin_role() <> 'owner' then
+    raise exception 'Only the Owner can create admin accounts';
+  end if;
+
+  v_login := lower(trim(coalesce(p_login_id, '')));
+  if length(v_login) < 3 then
+    raise exception 'Login ID must be at least 3 characters';
+  end if;
+
+  if p_role not in ('owner', 'editor', 'staff') then
+    raise exception 'Role must be owner, editor, or staff';
+  end if;
+
+  if length(trim(coalesce(p_temp_password, ''))) < 8 then
+    raise exception 'Temporary password must be at least 8 characters';
+  end if;
+
+  if exists (select 1 from public.admin_accounts where login_id = v_login) then
+    raise exception 'An admin account with this login ID already exists';
+  end if;
+
+  v_name := coalesce(nullif(trim(p_full_name), ''), v_login);
+
+  insert into public.admin_accounts (login_id, full_name, role, password_hash, active)
+  values (
+    v_login,
+    v_name,
+    p_role,
+    extensions.crypt(p_temp_password, extensions.gen_salt('bf', 10)),
+    true
+  )
+  returning * into v_created;
+
+  return jsonb_build_object(
+    'id', v_created.id,
+    'login_id', v_created.login_id,
+    'full_name', v_created.full_name,
+    'role', v_created.role,
+    'active', v_created.active,
+    'locked_until', v_created.locked_until,
+    'created_at', v_created.created_at,
+    'updated_at', v_created.updated_at
+  );
+end;
+$$;
+
+create or replace function public.admin_set_role(p_admin_id uuid, p_role public.user_role)
+returns void
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_current_role public.user_role;
+  v_active_owners integer;
+begin
+  if public.current_admin_role() is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  if public.current_admin_role() <> 'owner' then
+    raise exception 'Only the Owner can change account roles';
+  end if;
+
+  if p_role not in ('owner', 'editor', 'staff') then
+    raise exception 'Role must be owner, editor, or staff';
+  end if;
+
+  select role into v_current_role from public.admin_accounts where id = p_admin_id;
+  if not found then
+    raise exception 'Admin account not found';
+  end if;
+
+  if v_current_role = 'owner' and p_role <> 'owner' then
+    select count(*) into v_active_owners
+    from public.admin_accounts
+    where role = 'owner' and active = true and id <> p_admin_id;
+
+    if v_active_owners = 0 then
+      raise exception 'Cannot demote the last active Owner account';
+    end if;
+  end if;
+
+  update public.admin_accounts
+  set role = p_role, updated_at = now()
+  where id = p_admin_id;
+
+  if p_role = 'staff' then
+    delete from public.editor_sessions where admin_id = p_admin_id;
+  end if;
+end;
+$$;
+
+create or replace function public.admin_set_active(p_admin_id uuid, p_active boolean)
+returns void
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+declare
+  v_target public.admin_accounts%rowtype;
+  v_active_owners integer;
+begin
+  if public.current_admin_role() is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  if public.current_admin_role() <> 'owner' then
+    raise exception 'Only the Owner can change account status';
+  end if;
+
+  select * into v_target from public.admin_accounts where id = p_admin_id;
+  if not found then
+    raise exception 'Admin account not found';
+  end if;
+
+  if not p_active then
+    if p_admin_id = public.current_admin_id() then
+      raise exception 'You cannot deactivate your own active account';
+    end if;
+
+    if v_target.role = 'owner' then
+      select count(*) into v_active_owners
+      from public.admin_accounts
+      where role = 'owner' and active = true and id <> p_admin_id;
+
+      if v_active_owners = 0 then
+        raise exception 'Cannot deactivate the last active Owner account';
+      end if;
+    end if;
+  end if;
+
+  update public.admin_accounts
+  set active = p_active,
+      updated_at = now()
+  where id = p_admin_id;
+
+  if not p_active then
+    update public.admin_sessions set revoked = true where admin_id = p_admin_id;
+    delete from public.editor_sessions where admin_id = p_admin_id;
+  end if;
+end;
+$$;
+
+create or replace function public.admin_reset_password(p_admin_id uuid, p_new_password text)
+returns void
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+begin
+  if public.current_admin_role() is null then
+    raise exception 'Invalid or expired admin session';
+  end if;
+
+  if public.current_admin_role() <> 'owner' then
+    raise exception 'Only the Owner can reset admin passwords';
+  end if;
+
+  if length(trim(coalesce(p_new_password, ''))) < 8 then
+    raise exception 'New password must be at least 8 characters';
+  end if;
+
+  update public.admin_accounts
+  set password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf', 10)),
+      failed_attempts = 0,
+      locked_until = null,
+      updated_at = now()
+  where id = p_admin_id;
+
+  if not found then
+    raise exception 'Admin account not found';
+  end if;
+
+  update public.admin_sessions set revoked = true where admin_id = p_admin_id;
+  delete from public.editor_sessions where admin_id = p_admin_id;
 end;
 $$;
 
@@ -592,7 +1222,7 @@ create or replace function public.create_order(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_order_no text;
@@ -602,7 +1232,7 @@ begin
     raise exception 'Valid customer name and mobile number are required';
   end if;
 
-  v_order_no := 'ORD-' || upper(substr(encode(gen_random_bytes(4), 'hex'), 1, 6));
+  v_order_no := 'ORD-' || upper(substr(encode(extensions.gen_random_bytes(4), 'hex'), 1, 6));
 
   insert into public.orders (
     order_no, user_id, customer_name, customer_phone, customer_email,
@@ -657,34 +1287,34 @@ end;
 $$;
 
 -- One-time First-Run Setup RPC (SECURITY DEFINER)
--- Saves branding, owner profile, hashed editor password (in private editor_credentials),
--- and marks site_settings key = 'setup_complete' to true.
--- Refuses to run if setup_complete is already true OR if an owner already exists.
+-- Creates owner in admin_accounts, saves site_settings + editor_credentials, and sets setup_complete = true.
+-- Refuses to run if setup_complete is already true OR if an owner already exists in admin_accounts.
 drop function if exists public.bootstrap_store(text, text, text, text, text);
+drop function if exists public.complete_setup(text, text, text, text, text, text, text);
+drop function if exists public.complete_setup(text, text, text, text, text, text, text, text);
 
 create or replace function public.complete_setup(
   p_business_name text,
   p_primary_color text,
   p_industry text default '',
   p_logo_url text default null,
+  p_owner_login_id text default '',
   p_owner_name text default '',
-  p_owner_email text default '',
+  p_owner_password text default '',
   p_editor_password text default ''
 )
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
-  v_uid uuid;
-  v_auth_email text;
   v_business_name text;
   v_primary_color text;
+  v_login_id text;
   v_owner_name text;
-  v_owner_email text;
+  v_owner_id uuid;
 begin
-  -- Serialize concurrent first-run attempts
   perform pg_advisory_xact_lock(74829104);
 
   if exists (
@@ -697,20 +1327,24 @@ begin
 
   if exists (
     select 1
-    from public.profiles
+    from public.admin_accounts
     where role = 'owner'
   ) then
     raise exception 'An owner account already exists';
   end if;
 
-  v_uid := auth.uid();
-  if v_uid is null then
-    raise exception 'Owner account must be signed in before completing setup';
-  end if;
-
   v_business_name := trim(coalesce(p_business_name, ''));
   if length(v_business_name) = 0 then
     raise exception 'Business name is required';
+  end if;
+
+  v_login_id := lower(trim(coalesce(p_owner_login_id, '')));
+  if length(v_login_id) < 3 then
+    raise exception 'Owner login ID must be at least 3 characters';
+  end if;
+
+  if length(trim(coalesce(p_owner_password, ''))) < 8 then
+    raise exception 'Owner password must be at least 8 characters';
   end if;
 
   if length(trim(coalesce(p_editor_password, ''))) < 6 then
@@ -722,20 +1356,17 @@ begin
     v_primary_color := '#1F6F5C';
   end if;
 
-  select email into v_auth_email from auth.users where id = v_uid;
-  v_owner_email := coalesce(nullif(trim(v_auth_email), ''), nullif(trim(p_owner_email), ''));
-  if v_owner_email is null then
-    raise exception 'Valid owner email is required';
-  end if;
-  v_owner_name := coalesce(nullif(trim(p_owner_name), ''), v_owner_email);
+  v_owner_name := coalesce(nullif(trim(p_owner_name), ''), v_login_id);
 
-  insert into public.profiles (id, email, full_name, role, updated_at)
-  values (v_uid, lower(v_owner_email), v_owner_name, 'owner', now())
-  on conflict (id) do update
-    set email = excluded.email,
-        full_name = excluded.full_name,
-        role = 'owner',
-        updated_at = now();
+  insert into public.admin_accounts (login_id, full_name, role, password_hash, active)
+  values (
+    v_login_id,
+    v_owner_name,
+    'owner',
+    extensions.crypt(p_owner_password, extensions.gen_salt('bf', 10)),
+    true
+  )
+  returning id into v_owner_id;
 
   insert into public.site_settings (
     id, key, business_name, primary_color, industry, logo_url,
@@ -757,7 +1388,7 @@ begin
         updated_at = now();
 
   insert into public.editor_credentials (id, password_hash, updated_at)
-  values ('default', crypt(p_editor_password, gen_salt('bf', 10)), now())
+  values ('default', extensions.crypt(p_editor_password, extensions.gen_salt('bf', 10)), now())
   on conflict (id) do update
     set password_hash = excluded.password_hash,
         updated_at = now();
@@ -771,16 +1402,54 @@ begin
 
   return jsonb_build_object(
     'setup_complete', true,
-    'owner_id', v_uid,
-    'owner_email', lower(v_owner_email),
+    'owner_id', v_owner_id,
+    'login_id', v_login_id,
     'owner_name', v_owner_name,
     'business_name', v_business_name
   );
 end;
 $$;
 
-revoke all on function public.complete_setup(text, text, text, text, text, text, text) from public;
-grant execute on function public.complete_setup(text, text, text, text, text, text, text) to authenticated;
+-- Explicit EXECUTE grants for admin & setup RPCs (admin requests arrive as anon with x-admin-token)
+revoke all on function public.current_admin_id() from public;
+revoke all on function public.current_admin_role() from public;
+revoke all on function public.current_user_role() from public;
+revoke all on function public.has_active_editor_session() from public;
+grant execute on function public.current_admin_id() to anon, authenticated;
+grant execute on function public.current_admin_role() to anon, authenticated;
+grant execute on function public.current_user_role() to anon, authenticated;
+grant execute on function public.has_active_editor_session() to anon, authenticated;
+
+revoke all on function public.unlock_editor(text) from public;
+revoke all on function public.touch_editor_session() from public;
+revoke all on function public.lock_editor() from public;
+revoke all on function public.change_editor_password(text, text) from public;
+grant execute on function public.unlock_editor(text) to anon, authenticated;
+grant execute on function public.touch_editor_session() to anon, authenticated;
+grant execute on function public.lock_editor() to anon, authenticated;
+grant execute on function public.change_editor_password(text, text) to anon, authenticated;
+
+revoke all on function public.admin_login(text, text) from public;
+revoke all on function public.admin_logout() from public;
+revoke all on function public.admin_me() from public;
+revoke all on function public.admin_change_my_password(text, text) from public;
+revoke all on function public.admin_list_accounts() from public;
+revoke all on function public.admin_create_account(text, text, public.user_role, text) from public;
+revoke all on function public.admin_set_role(uuid, public.user_role) from public;
+revoke all on function public.admin_set_active(uuid, boolean) from public;
+revoke all on function public.admin_reset_password(uuid, text) from public;
+revoke all on function public.complete_setup(text, text, text, text, text, text, text, text) from public;
+
+grant execute on function public.admin_login(text, text) to anon, authenticated;
+grant execute on function public.admin_logout() to anon, authenticated;
+grant execute on function public.admin_me() to anon, authenticated;
+grant execute on function public.admin_change_my_password(text, text) to anon, authenticated;
+grant execute on function public.admin_list_accounts() to anon, authenticated;
+grant execute on function public.admin_create_account(text, text, public.user_role, text) to anon, authenticated;
+grant execute on function public.admin_set_role(uuid, public.user_role) to anon, authenticated;
+grant execute on function public.admin_set_active(uuid, boolean) to anon, authenticated;
+grant execute on function public.admin_reset_password(uuid, text) to anon, authenticated;
+grant execute on function public.complete_setup(text, text, text, text, text, text, text, text) to anon, authenticated;
 
 -- 6. STORAGE BUCKETS & POLICIES
 
@@ -878,307 +1547,9 @@ values
 on conflict (code) do nothing;
 
 -- ============================================================================
--- 8. ADDITIVE MIGRATION (Safe to run standalone on an existing Supabase DB)
+-- 8. UPGRADING AN EXISTING DATABASE?
 -- ============================================================================
--- Run this section in Supabase SQL Editor if you already executed an earlier
--- version of schema.sql. It is idempotent and preserves all existing data.
+-- For databases created with an earlier version of schema.sql, run
+-- supabase/migrate_admin_auth.sql instead of re-running the full schema.
 
-create extension if not exists pgcrypto;
-
--- 8a. Private table for hashed Site Editor password (zero public policies)
-create table if not exists public.editor_credentials (
-  id text primary key default 'default',
-  password_hash text not null,
-  updated_at timestamptz not null default now()
-);
-
-alter table public.editor_credentials enable row level security;
-revoke all on table public.editor_credentials from public, anon, authenticated;
-
--- 8b. Move any existing editor_password_hash out of site_settings & add key/value columns
-do $$
-begin
-  if exists (
-    select 1
-    from information_schema.columns
-    where table_schema = 'public'
-      and table_name = 'site_settings'
-      and column_name = 'editor_password_hash'
-  ) then
-    insert into public.editor_credentials (id, password_hash, updated_at)
-    select 'default', editor_password_hash, now()
-    from public.site_settings
-    where id = 'default'
-      and editor_password_hash is not null
-      and length(trim(editor_password_hash)) > 0
-    on conflict (id) do update
-      set password_hash = excluded.password_hash,
-          updated_at = now();
-
-    drop view if exists public.public_site_settings;
-    alter table public.site_settings drop column editor_password_hash;
-  end if;
-end $$;
-
-alter table public.site_settings add column if not exists key text;
-alter table public.site_settings add column if not exists value jsonb;
-
-create unique index if not exists site_settings_key_unique_idx
-  on public.site_settings (key)
-  where key is not null;
-
-update public.site_settings
-set key = 'store_config'
-where id = 'default' and key is null;
-
-create or replace view public.public_site_settings as
-select
-  id, business_name, short_description, social_links, industry, logo_url,
-  primary_color, announcement_text, announcement_enabled, upi_enabled,
-  upi_qr_url, upi_id, upi_payee_name, upi_instruction,
-  require_payment_screenshot, require_utr, require_mobile,
-  require_full_address, require_pin, show_email_optional,
-  owner_whatsapp, show_whatsapp_on_orders, flat_shipping_amount,
-  free_shipping_above, gst_number, shop_address, contact_phone,
-  contact_email, shop_hours, map_embed_url, seo_title, seo_description,
-  updated_at
-from public.site_settings
-where id = 'default';
-
--- 8c. RLS SELECT policy for anonymous & authenticated visitors on non-sensitive site_settings
-grant select on public.site_settings to anon, authenticated;
-grant select on public.public_site_settings to anon, authenticated;
-
-drop policy if exists "Public reads site settings" on public.site_settings;
-drop policy if exists "Anon reads non-sensitive site settings" on public.site_settings;
-create policy "Anon reads non-sensitive site settings"
-on public.site_settings for select
-to anon, authenticated
-using (
-  id = 'default'
-  or key in ('store_config', 'setup_complete')
-);
-
-drop policy if exists "Owner or unlocked editor updates site settings" on public.site_settings;
-create policy "Owner or unlocked editor updates site settings"
-on public.site_settings for update
-to authenticated
-using (
-  id = 'default'
-  and (
-    public.current_user_role() = 'owner'
-    or public.has_active_editor_session()
-  )
-)
-with check (
-  id = 'default'
-  and (
-    public.current_user_role() = 'owner'
-    or public.has_active_editor_session()
-  )
-);
-
--- 8d. Update unlock_editor & change_editor_password to read/write private editor_credentials
-create or replace function public.unlock_editor(p_password text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_role public.user_role;
-  v_hash text;
-  v_session_id uuid;
-  v_expires timestamptz;
-begin
-  if auth.uid() is null then
-    raise exception 'Authentication required';
-  end if;
-
-  select role into v_role from public.profiles where id = auth.uid();
-  if v_role not in ('owner', 'editor') then
-    raise exception 'Only Owner and Editor roles can unlock the Site Editor';
-  end if;
-
-  select password_hash into v_hash from public.editor_credentials where id = 'default';
-  if v_hash is null or crypt(p_password, v_hash) <> v_hash then
-    raise exception 'Invalid editor password';
-  end if;
-
-  delete from public.editor_sessions where user_id = auth.uid();
-
-  v_expires := now() + interval '15 minutes';
-  insert into public.editor_sessions (user_id, last_activity_at, expires_at)
-  values (auth.uid(), now(), v_expires)
-  returning id into v_session_id;
-
-  return jsonb_build_object(
-    'session_id', v_session_id,
-    'expires_at', v_expires
-  );
-end;
-$$;
-
-create or replace function public.change_editor_password(p_current_password text, p_new_password text)
-returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_hash text;
-begin
-  if public.current_user_role() <> 'owner' then
-    raise exception 'Only the Owner can change the editor password';
-  end if;
-
-  if length(trim(p_new_password)) < 6 then
-    raise exception 'New password must be at least 6 characters';
-  end if;
-
-  select password_hash into v_hash from public.editor_credentials where id = 'default';
-  if v_hash is not null and crypt(p_current_password, v_hash) <> v_hash then
-    raise exception 'Current password is incorrect';
-  end if;
-
-  insert into public.editor_credentials (id, password_hash, updated_at)
-  values ('default', crypt(p_new_password, gen_salt('bf', 10)), now())
-  on conflict (id) do update
-    set password_hash = excluded.password_hash,
-        updated_at = now();
-
-  delete from public.editor_sessions;
-end;
-$$;
-
--- 8e. Replace legacy bootstrap_store with guarded complete_setup RPC
-drop function if exists public.bootstrap_store(text, text, text, text, text);
-
-create or replace function public.complete_setup(
-  p_business_name text,
-  p_primary_color text,
-  p_industry text default '',
-  p_logo_url text default null,
-  p_owner_name text default '',
-  p_owner_email text default '',
-  p_editor_password text default ''
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_uid uuid;
-  v_auth_email text;
-  v_business_name text;
-  v_primary_color text;
-  v_owner_name text;
-  v_owner_email text;
-begin
-  perform pg_advisory_xact_lock(74829104);
-
-  if exists (
-    select 1
-    from public.site_settings
-    where key = 'setup_complete' and value = 'true'::jsonb
-  ) then
-    raise exception 'Store setup is already complete';
-  end if;
-
-  if exists (
-    select 1
-    from public.profiles
-    where role = 'owner'
-  ) then
-    raise exception 'An owner account already exists';
-  end if;
-
-  v_uid := auth.uid();
-  if v_uid is null then
-    raise exception 'Owner account must be signed in before completing setup';
-  end if;
-
-  v_business_name := trim(coalesce(p_business_name, ''));
-  if length(v_business_name) = 0 then
-    raise exception 'Business name is required';
-  end if;
-
-  if length(trim(coalesce(p_editor_password, ''))) < 6 then
-    raise exception 'Site Editor password must be at least 6 characters';
-  end if;
-
-  v_primary_color := trim(coalesce(p_primary_color, '#1F6F5C'));
-  if v_primary_color !~ '^#[0-9A-Fa-f]{6}$' then
-    v_primary_color := '#1F6F5C';
-  end if;
-
-  select email into v_auth_email from auth.users where id = v_uid;
-  v_owner_email := coalesce(nullif(trim(v_auth_email), ''), nullif(trim(p_owner_email), ''));
-  if v_owner_email is null then
-    raise exception 'Valid owner email is required';
-  end if;
-  v_owner_name := coalesce(nullif(trim(p_owner_name), ''), v_owner_email);
-
-  insert into public.profiles (id, email, full_name, role, updated_at)
-  values (v_uid, lower(v_owner_email), v_owner_name, 'owner', now())
-  on conflict (id) do update
-    set email = excluded.email,
-        full_name = excluded.full_name,
-        role = 'owner',
-        updated_at = now();
-
-  insert into public.site_settings (
-    id, key, business_name, primary_color, industry, logo_url,
-    upi_payee_name, seo_title, updated_at
-  )
-  values (
-    'default', 'store_config', v_business_name, v_primary_color,
-    coalesce(trim(p_industry), ''), p_logo_url,
-    v_business_name, v_business_name, now()
-  )
-  on conflict (id) do update
-    set key = 'store_config',
-        business_name = excluded.business_name,
-        primary_color = excluded.primary_color,
-        industry = excluded.industry,
-        logo_url = excluded.logo_url,
-        upi_payee_name = excluded.upi_payee_name,
-        seo_title = excluded.seo_title,
-        updated_at = now();
-
-  insert into public.editor_credentials (id, password_hash, updated_at)
-  values ('default', crypt(p_editor_password, gen_salt('bf', 10)), now())
-  on conflict (id) do update
-    set password_hash = excluded.password_hash,
-        updated_at = now();
-
-  insert into public.site_settings (id, key, value, updated_at)
-  values ('setup_complete', 'setup_complete', 'true'::jsonb, now())
-  on conflict (id) do update
-    set key = 'setup_complete',
-        value = 'true'::jsonb,
-        updated_at = now();
-
-  return jsonb_build_object(
-    'setup_complete', true,
-    'owner_id', v_uid,
-    'owner_email', lower(v_owner_email),
-    'owner_name', v_owner_name,
-    'business_name', v_business_name
-  );
-end;
-$$;
-
-revoke all on function public.complete_setup(text, text, text, text, text, text, text) from public;
-grant execute on function public.complete_setup(text, text, text, text, text, text, text) to authenticated;
-
--- 8f. Backfill setup_complete = true if an owner already exists in this database
-insert into public.site_settings (id, key, value, updated_at)
-select 'setup_complete', 'setup_complete', 'true'::jsonb, now()
-where exists (select 1 from public.profiles where role = 'owner')
-on conflict (id) do update
-  set key = 'setup_complete',
-      value = 'true'::jsonb,
-      updated_at = now();
 
