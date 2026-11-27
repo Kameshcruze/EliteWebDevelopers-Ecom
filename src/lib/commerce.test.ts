@@ -201,3 +201,46 @@ test('canAccessAdminSection enforces owner, editor, and staff RBAC matrix', () =
 
   assert.equal(canAccessAdminSection('customer', 'dashboard'), false);
 });
+
+test('resolveSetupStatusFromQuery only marks incomplete on succeeded empty/false query, never on error', async () => {
+  const { resolveSetupStatusFromQuery } = await import('./commerce');
+
+  assert.deepEqual(
+    resolveSetupStatusFromQuery({ data: { key: 'setup_complete', value: true }, error: null }),
+    { status: 'complete', errorMessage: null }
+  );
+
+  assert.deepEqual(
+    resolveSetupStatusFromQuery({ data: { key: 'setup_complete', value: false }, error: null }),
+    { status: 'incomplete', errorMessage: null }
+  );
+
+  assert.deepEqual(
+    resolveSetupStatusFromQuery({ data: null, error: null }),
+    { status: 'incomplete', errorMessage: null }
+  );
+
+  const errRes = resolveSetupStatusFromQuery({
+    data: null,
+    error: { message: 'permission denied for table site_settings' },
+  });
+  assert.equal(errRes.status, 'error');
+  assert.equal(errRes.errorMessage, 'permission denied for table site_settings');
+});
+
+test('getSetupRouteDecision blocks /setup after completion and never redirects to /setup on error', async () => {
+  const { getSetupRouteDecision } = await import('./commerce');
+
+  assert.equal(getSetupRouteDecision('loading', '/'), 'render_loading');
+  assert.equal(getSetupRouteDecision('error', '/'), 'render_error');
+  assert.equal(getSetupRouteDecision('error', '/setup'), 'render_error');
+
+  assert.equal(getSetupRouteDecision('incomplete', '/'), 'redirect_setup');
+  assert.equal(getSetupRouteDecision('incomplete', '/admin'), 'redirect_setup');
+  assert.equal(getSetupRouteDecision('incomplete', '/setup'), 'render_app');
+
+  assert.equal(getSetupRouteDecision('complete', '/setup'), 'redirect_home');
+  assert.equal(getSetupRouteDecision('complete', '/'), 'render_app');
+  assert.equal(getSetupRouteDecision('complete', '/admin'), 'render_app');
+});
+

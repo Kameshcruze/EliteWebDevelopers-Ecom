@@ -15,7 +15,7 @@ const SETTING_TABS = [
 ] as const;
 
 export function AdminSettingsPage() {
-  const { settings, updateSettings, resetToEmptyForWizard } = useStore();
+  const { settings, updateSettings } = useStore();
   const navigate = useNavigate();
   const qrInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -77,20 +77,20 @@ export function AdminSettingsPage() {
 
       {activeTab === 'store' ? (
         <div className="ds-card max-w-[600px] space-y-4">
-          <h2 className="text-[18px] font-bold text-[var(--ink)]">Store setup</h2>
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-[18px] font-bold text-[var(--ink)]">Store setup</h2>
+            <span className="badge-green">Setup complete</span>
+          </div>
           <p className="text-[14px] text-[var(--muted)] leading-relaxed">
-            Use the First-Run Setup Wizard to reconfigure your business name, brand colours, logo,
-            owner credentials, and neutral sample content from scratch.
+            Initial store setup is locked once completed. Update your business name, primary brand
+            colour, logo, and homepage sections anytime in Site Editor.
           </p>
           <button
             type="button"
-            onClick={() => {
-              resetToEmptyForWizard();
-              navigate('/setup');
-            }}
+            onClick={() => navigate('/admin/site-editor')}
             className="ds-btn-outline"
           >
-            Open First-Run Setup Wizard
+            Open Site Editor
           </button>
         </div>
       ) : (

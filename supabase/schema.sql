@@ -78,12 +78,20 @@ create table if not exists public.site_settings (
   -- SEO
   seo_title text not null default '[Business Name]',
   seo_description text not null default '[Short business description]',
-  -- Server-side bcrypt hash for Site Editor lock (never exposed in client views)
-  editor_password_hash text,
+  -- Optional key/value columns for single-source flags such as key = 'setup_complete'
+  key text unique,
+  value jsonb,
   updated_at timestamptz not null default now()
 );
 
--- Public-safe view excluding editor_password_hash
+-- Private credentials table: NO public RLS policy and NO anon/authenticated grants
+create table if not exists public.editor_credentials (
+  id text primary key default 'default',
+  password_hash text not null,
+  updated_at timestamptz not null default now()
+);
+
+-- Public-safe view of storefront config row
 create or replace view public.public_site_settings as
 select
   id, business_name, short_description, social_links, industry, logo_url,
@@ -95,7 +103,8 @@ select
   free_shipping_above, gst_number, shop_address, contact_phone,
   contact_email, shop_hours, map_embed_url, seo_title, seo_description,
   updated_at
-from public.site_settings;
+from public.site_settings
+where id = 'default';
 
 create table if not exists public.pages (
   id uuid primary key default gen_random_uuid(),
@@ -268,6 +277,7 @@ $$;
 
 alter table public.profiles enable row level security;
 alter table public.site_settings enable row level security;
+alter table public.editor_credentials enable row level security;
 alter table public.pages enable row level security;
 alter table public.homepage_sections enable row level security;
 alter table public.menus enable row level security;
@@ -278,6 +288,34 @@ alter table public.coupons enable row level security;
 alter table public.banners enable row level security;
 alter table public.editor_sessions enable row level security;
 alter table public.audit_log enable row level security;
+
+-- Lock down private editor_credentials table so no public or client role can ever read/write it directly
+revoke all on table public.editor_credentials from public, anon, authenticated;
+
+-- Auto-create customer profile on auth signup
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.profiles (id, email, full_name, role)
+  values (
+    new.id,
+    coalesce(new.email, ''),
+    coalesce(new.raw_user_meta_data ->> 'full_name', ''),
+    'customer'
+  )
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute procedure public.handle_new_user();
 
 -- Profiles
 drop policy if exists "Users read own profile or owner/staff reads all" on public.profiles;
@@ -300,22 +338,37 @@ on public.profiles for all
 using (public.current_user_role() = 'owner')
 with check (public.current_user_role() = 'owner');
 
--- Site Settings (owner can write; editor requires active editor session; public reads via public_site_settings)
+-- Site Settings (non-sensitive branding, contact, UPI QR, and setup_complete readable by anon & authenticated)
+grant select on public.site_settings to anon, authenticated;
+grant select on public.public_site_settings to anon, authenticated;
+
 drop policy if exists "Public reads site settings" on public.site_settings;
-create policy "Public reads site settings"
+drop policy if exists "Anon reads non-sensitive site settings" on public.site_settings;
+create policy "Anon reads non-sensitive site settings"
 on public.site_settings for select
-using (true);
+to anon, authenticated
+using (
+  id = 'default'
+  or key in ('store_config', 'setup_complete')
+);
 
 drop policy if exists "Owner or unlocked editor updates site settings" on public.site_settings;
 create policy "Owner or unlocked editor updates site settings"
 on public.site_settings for update
+to authenticated
 using (
-  public.current_user_role() = 'owner'
-  or public.has_active_editor_session()
+  id = 'default'
+  and (
+    public.current_user_role() = 'owner'
+    or public.has_active_editor_session()
+  )
 )
 with check (
-  public.current_user_role() = 'owner'
-  or public.has_active_editor_session()
+  id = 'default'
+  and (
+    public.current_user_role() = 'owner'
+    or public.has_active_editor_session()
+  )
 );
 
 -- Site content tables (pages, homepage_sections, menus):
@@ -429,7 +482,7 @@ begin
     raise exception 'Only Owner and Editor roles can unlock the Site Editor';
   end if;
 
-  select editor_password_hash into v_hash from public.site_settings where id = 'default';
+  select password_hash into v_hash from public.editor_credentials where id = 'default';
   if v_hash is null or crypt(p_password, v_hash) <> v_hash then
     raise exception 'Invalid editor password';
   end if;
@@ -501,15 +554,16 @@ begin
     raise exception 'New password must be at least 6 characters';
   end if;
 
-  select editor_password_hash into v_hash from public.site_settings where id = 'default';
+  select password_hash into v_hash from public.editor_credentials where id = 'default';
   if v_hash is not null and crypt(p_current_password, v_hash) <> v_hash then
     raise exception 'Current password is incorrect';
   end if;
 
-  update public.site_settings
-  set editor_password_hash = crypt(p_new_password, gen_salt('bf', 10)),
-      updated_at = now()
-  where id = 'default';
+  insert into public.editor_credentials (id, password_hash, updated_at)
+  values ('default', crypt(p_new_password, gen_salt('bf', 10)), now())
+  on conflict (id) do update
+    set password_hash = excluded.password_hash,
+        updated_at = now();
 
   -- Force re-unlock on all active editor sessions
   delete from public.editor_sessions;
@@ -602,46 +656,131 @@ begin
 end;
 $$;
 
--- First-run wizard bootstrap RPC (runs only when site_settings is empty)
-create or replace function public.bootstrap_store(
+-- One-time First-Run Setup RPC (SECURITY DEFINER)
+-- Saves branding, owner profile, hashed editor password (in private editor_credentials),
+-- and marks site_settings key = 'setup_complete' to true.
+-- Refuses to run if setup_complete is already true OR if an owner already exists.
+drop function if exists public.bootstrap_store(text, text, text, text, text);
+
+create or replace function public.complete_setup(
   p_business_name text,
   p_primary_color text,
-  p_industry text,
-  p_logo_url text,
-  p_editor_password text
+  p_industry text default '',
+  p_logo_url text default null,
+  p_owner_name text default '',
+  p_owner_email text default '',
+  p_editor_password text default ''
 )
-returns void
+returns jsonb
 language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_uid uuid;
+  v_auth_email text;
+  v_business_name text;
+  v_primary_color text;
+  v_owner_name text;
+  v_owner_email text;
 begin
-  if exists (select 1 from public.site_settings where id = 'default') then
-    raise exception 'Store is already initialized';
+  -- Serialize concurrent first-run attempts
+  perform pg_advisory_xact_lock(74829104);
+
+  if exists (
+    select 1
+    from public.site_settings
+    where key = 'setup_complete' and value = 'true'::jsonb
+  ) then
+    raise exception 'Store setup is already complete';
   end if;
 
-  if auth.uid() is null then
-    raise exception 'Owner account must be signed in before bootstrapping';
+  if exists (
+    select 1
+    from public.profiles
+    where role = 'owner'
+  ) then
+    raise exception 'An owner account already exists';
   end if;
 
-  update public.profiles set role = 'owner' where id = auth.uid();
+  v_uid := auth.uid();
+  if v_uid is null then
+    raise exception 'Owner account must be signed in before completing setup';
+  end if;
+
+  v_business_name := trim(coalesce(p_business_name, ''));
+  if length(v_business_name) = 0 then
+    raise exception 'Business name is required';
+  end if;
+
+  if length(trim(coalesce(p_editor_password, ''))) < 6 then
+    raise exception 'Site Editor password must be at least 6 characters';
+  end if;
+
+  v_primary_color := trim(coalesce(p_primary_color, '#1F6F5C'));
+  if v_primary_color !~ '^#[0-9A-Fa-f]{6}$' then
+    v_primary_color := '#1F6F5C';
+  end if;
+
+  select email into v_auth_email from auth.users where id = v_uid;
+  v_owner_email := coalesce(nullif(trim(v_auth_email), ''), nullif(trim(p_owner_email), ''));
+  if v_owner_email is null then
+    raise exception 'Valid owner email is required';
+  end if;
+  v_owner_name := coalesce(nullif(trim(p_owner_name), ''), v_owner_email);
+
+  insert into public.profiles (id, email, full_name, role, updated_at)
+  values (v_uid, lower(v_owner_email), v_owner_name, 'owner', now())
+  on conflict (id) do update
+    set email = excluded.email,
+        full_name = excluded.full_name,
+        role = 'owner',
+        updated_at = now();
 
   insert into public.site_settings (
-    id, business_name, primary_color, industry, logo_url,
-    upi_payee_name, seo_title, editor_password_hash
+    id, key, business_name, primary_color, industry, logo_url,
+    upi_payee_name, seo_title, updated_at
   )
   values (
-    'default',
-    coalesce(nullif(trim(p_business_name), ''), '[Business Name]'),
-    coalesce(nullif(trim(p_primary_color), ''), '#1F6F5C'),
-    coalesce(trim(p_industry), ''),
-    p_logo_url,
-    coalesce(nullif(trim(p_business_name), ''), '[Business Name]'),
-    coalesce(nullif(trim(p_business_name), ''), '[Business Name]'),
-    crypt(p_editor_password, gen_salt('bf', 10))
+    'default', 'store_config', v_business_name, v_primary_color,
+    coalesce(trim(p_industry), ''), p_logo_url,
+    v_business_name, v_business_name, now()
+  )
+  on conflict (id) do update
+    set key = 'store_config',
+        business_name = excluded.business_name,
+        primary_color = excluded.primary_color,
+        industry = excluded.industry,
+        logo_url = excluded.logo_url,
+        upi_payee_name = excluded.upi_payee_name,
+        seo_title = excluded.seo_title,
+        updated_at = now();
+
+  insert into public.editor_credentials (id, password_hash, updated_at)
+  values ('default', crypt(p_editor_password, gen_salt('bf', 10)), now())
+  on conflict (id) do update
+    set password_hash = excluded.password_hash,
+        updated_at = now();
+
+  insert into public.site_settings (id, key, value, updated_at)
+  values ('setup_complete', 'setup_complete', 'true'::jsonb, now())
+  on conflict (id) do update
+    set key = 'setup_complete',
+        value = 'true'::jsonb,
+        updated_at = now();
+
+  return jsonb_build_object(
+    'setup_complete', true,
+    'owner_id', v_uid,
+    'owner_email', lower(v_owner_email),
+    'owner_name', v_owner_name,
+    'business_name', v_business_name
   );
 end;
 $$;
+
+revoke all on function public.complete_setup(text, text, text, text, text, text, text) from public;
+grant execute on function public.complete_setup(text, text, text, text, text, text, text) to authenticated;
 
 -- 6. STORAGE BUCKETS & POLICIES
 
@@ -679,11 +818,12 @@ using (bucket_id = 'payment-proofs' and public.current_user_role() in ('owner', 
 -- 7. NEUTRAL PLACEHOLDER SEED DATA
 
 insert into public.site_settings (
-  id, business_name, short_description, social_links, primary_color,
+  id, key, business_name, short_description, social_links, primary_color,
   announcement_text, upi_id, upi_payee_name, upi_instruction
 )
 values (
   'default',
+  'store_config',
   '[Business Name]',
   '[Short business description]',
   '[Social links]',
@@ -736,3 +876,309 @@ values
   ('[CODE10]', 'percent', 10, '10% off', 0, '[date]', true),
   ('[FREESHIP]', 'free_shipping', 0, 'Free shipping', 0, '[date]', true)
 on conflict (code) do nothing;
+
+-- ============================================================================
+-- 8. ADDITIVE MIGRATION (Safe to run standalone on an existing Supabase DB)
+-- ============================================================================
+-- Run this section in Supabase SQL Editor if you already executed an earlier
+-- version of schema.sql. It is idempotent and preserves all existing data.
+
+create extension if not exists pgcrypto;
+
+-- 8a. Private table for hashed Site Editor password (zero public policies)
+create table if not exists public.editor_credentials (
+  id text primary key default 'default',
+  password_hash text not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.editor_credentials enable row level security;
+revoke all on table public.editor_credentials from public, anon, authenticated;
+
+-- 8b. Move any existing editor_password_hash out of site_settings & add key/value columns
+do $$
+begin
+  if exists (
+    select 1
+    from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'site_settings'
+      and column_name = 'editor_password_hash'
+  ) then
+    insert into public.editor_credentials (id, password_hash, updated_at)
+    select 'default', editor_password_hash, now()
+    from public.site_settings
+    where id = 'default'
+      and editor_password_hash is not null
+      and length(trim(editor_password_hash)) > 0
+    on conflict (id) do update
+      set password_hash = excluded.password_hash,
+          updated_at = now();
+
+    drop view if exists public.public_site_settings;
+    alter table public.site_settings drop column editor_password_hash;
+  end if;
+end $$;
+
+alter table public.site_settings add column if not exists key text;
+alter table public.site_settings add column if not exists value jsonb;
+
+create unique index if not exists site_settings_key_unique_idx
+  on public.site_settings (key)
+  where key is not null;
+
+update public.site_settings
+set key = 'store_config'
+where id = 'default' and key is null;
+
+create or replace view public.public_site_settings as
+select
+  id, business_name, short_description, social_links, industry, logo_url,
+  primary_color, announcement_text, announcement_enabled, upi_enabled,
+  upi_qr_url, upi_id, upi_payee_name, upi_instruction,
+  require_payment_screenshot, require_utr, require_mobile,
+  require_full_address, require_pin, show_email_optional,
+  owner_whatsapp, show_whatsapp_on_orders, flat_shipping_amount,
+  free_shipping_above, gst_number, shop_address, contact_phone,
+  contact_email, shop_hours, map_embed_url, seo_title, seo_description,
+  updated_at
+from public.site_settings
+where id = 'default';
+
+-- 8c. RLS SELECT policy for anonymous & authenticated visitors on non-sensitive site_settings
+grant select on public.site_settings to anon, authenticated;
+grant select on public.public_site_settings to anon, authenticated;
+
+drop policy if exists "Public reads site settings" on public.site_settings;
+drop policy if exists "Anon reads non-sensitive site settings" on public.site_settings;
+create policy "Anon reads non-sensitive site settings"
+on public.site_settings for select
+to anon, authenticated
+using (
+  id = 'default'
+  or key in ('store_config', 'setup_complete')
+);
+
+drop policy if exists "Owner or unlocked editor updates site settings" on public.site_settings;
+create policy "Owner or unlocked editor updates site settings"
+on public.site_settings for update
+to authenticated
+using (
+  id = 'default'
+  and (
+    public.current_user_role() = 'owner'
+    or public.has_active_editor_session()
+  )
+)
+with check (
+  id = 'default'
+  and (
+    public.current_user_role() = 'owner'
+    or public.has_active_editor_session()
+  )
+);
+
+-- 8d. Update unlock_editor & change_editor_password to read/write private editor_credentials
+create or replace function public.unlock_editor(p_password text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_role public.user_role;
+  v_hash text;
+  v_session_id uuid;
+  v_expires timestamptz;
+begin
+  if auth.uid() is null then
+    raise exception 'Authentication required';
+  end if;
+
+  select role into v_role from public.profiles where id = auth.uid();
+  if v_role not in ('owner', 'editor') then
+    raise exception 'Only Owner and Editor roles can unlock the Site Editor';
+  end if;
+
+  select password_hash into v_hash from public.editor_credentials where id = 'default';
+  if v_hash is null or crypt(p_password, v_hash) <> v_hash then
+    raise exception 'Invalid editor password';
+  end if;
+
+  delete from public.editor_sessions where user_id = auth.uid();
+
+  v_expires := now() + interval '15 minutes';
+  insert into public.editor_sessions (user_id, last_activity_at, expires_at)
+  values (auth.uid(), now(), v_expires)
+  returning id into v_session_id;
+
+  return jsonb_build_object(
+    'session_id', v_session_id,
+    'expires_at', v_expires
+  );
+end;
+$$;
+
+create or replace function public.change_editor_password(p_current_password text, p_new_password text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_hash text;
+begin
+  if public.current_user_role() <> 'owner' then
+    raise exception 'Only the Owner can change the editor password';
+  end if;
+
+  if length(trim(p_new_password)) < 6 then
+    raise exception 'New password must be at least 6 characters';
+  end if;
+
+  select password_hash into v_hash from public.editor_credentials where id = 'default';
+  if v_hash is not null and crypt(p_current_password, v_hash) <> v_hash then
+    raise exception 'Current password is incorrect';
+  end if;
+
+  insert into public.editor_credentials (id, password_hash, updated_at)
+  values ('default', crypt(p_new_password, gen_salt('bf', 10)), now())
+  on conflict (id) do update
+    set password_hash = excluded.password_hash,
+        updated_at = now();
+
+  delete from public.editor_sessions;
+end;
+$$;
+
+-- 8e. Replace legacy bootstrap_store with guarded complete_setup RPC
+drop function if exists public.bootstrap_store(text, text, text, text, text);
+
+create or replace function public.complete_setup(
+  p_business_name text,
+  p_primary_color text,
+  p_industry text default '',
+  p_logo_url text default null,
+  p_owner_name text default '',
+  p_owner_email text default '',
+  p_editor_password text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid;
+  v_auth_email text;
+  v_business_name text;
+  v_primary_color text;
+  v_owner_name text;
+  v_owner_email text;
+begin
+  perform pg_advisory_xact_lock(74829104);
+
+  if exists (
+    select 1
+    from public.site_settings
+    where key = 'setup_complete' and value = 'true'::jsonb
+  ) then
+    raise exception 'Store setup is already complete';
+  end if;
+
+  if exists (
+    select 1
+    from public.profiles
+    where role = 'owner'
+  ) then
+    raise exception 'An owner account already exists';
+  end if;
+
+  v_uid := auth.uid();
+  if v_uid is null then
+    raise exception 'Owner account must be signed in before completing setup';
+  end if;
+
+  v_business_name := trim(coalesce(p_business_name, ''));
+  if length(v_business_name) = 0 then
+    raise exception 'Business name is required';
+  end if;
+
+  if length(trim(coalesce(p_editor_password, ''))) < 6 then
+    raise exception 'Site Editor password must be at least 6 characters';
+  end if;
+
+  v_primary_color := trim(coalesce(p_primary_color, '#1F6F5C'));
+  if v_primary_color !~ '^#[0-9A-Fa-f]{6}$' then
+    v_primary_color := '#1F6F5C';
+  end if;
+
+  select email into v_auth_email from auth.users where id = v_uid;
+  v_owner_email := coalesce(nullif(trim(v_auth_email), ''), nullif(trim(p_owner_email), ''));
+  if v_owner_email is null then
+    raise exception 'Valid owner email is required';
+  end if;
+  v_owner_name := coalesce(nullif(trim(p_owner_name), ''), v_owner_email);
+
+  insert into public.profiles (id, email, full_name, role, updated_at)
+  values (v_uid, lower(v_owner_email), v_owner_name, 'owner', now())
+  on conflict (id) do update
+    set email = excluded.email,
+        full_name = excluded.full_name,
+        role = 'owner',
+        updated_at = now();
+
+  insert into public.site_settings (
+    id, key, business_name, primary_color, industry, logo_url,
+    upi_payee_name, seo_title, updated_at
+  )
+  values (
+    'default', 'store_config', v_business_name, v_primary_color,
+    coalesce(trim(p_industry), ''), p_logo_url,
+    v_business_name, v_business_name, now()
+  )
+  on conflict (id) do update
+    set key = 'store_config',
+        business_name = excluded.business_name,
+        primary_color = excluded.primary_color,
+        industry = excluded.industry,
+        logo_url = excluded.logo_url,
+        upi_payee_name = excluded.upi_payee_name,
+        seo_title = excluded.seo_title,
+        updated_at = now();
+
+  insert into public.editor_credentials (id, password_hash, updated_at)
+  values ('default', crypt(p_editor_password, gen_salt('bf', 10)), now())
+  on conflict (id) do update
+    set password_hash = excluded.password_hash,
+        updated_at = now();
+
+  insert into public.site_settings (id, key, value, updated_at)
+  values ('setup_complete', 'setup_complete', 'true'::jsonb, now())
+  on conflict (id) do update
+    set key = 'setup_complete',
+        value = 'true'::jsonb,
+        updated_at = now();
+
+  return jsonb_build_object(
+    'setup_complete', true,
+    'owner_id', v_uid,
+    'owner_email', lower(v_owner_email),
+    'owner_name', v_owner_name,
+    'business_name', v_business_name
+  );
+end;
+$$;
+
+revoke all on function public.complete_setup(text, text, text, text, text, text, text) from public;
+grant execute on function public.complete_setup(text, text, text, text, text, text, text) to authenticated;
+
+-- 8f. Backfill setup_complete = true if an owner already exists in this database
+insert into public.site_settings (id, key, value, updated_at)
+select 'setup_complete', 'setup_complete', 'true'::jsonb, now()
+where exists (select 1 from public.profiles where role = 'owner')
+on conflict (id) do update
+  set key = 'setup_complete',
+      value = 'true'::jsonb,
+      updated_at = now();
+

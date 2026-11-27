@@ -30,14 +30,19 @@ import {
   DEFAULT_SITE_SETTINGS,
   DEFAULT_TEAM,
 } from '../lib/seedData';
-import { getEditorMinutesRemaining } from '../lib/commerce';
+import {
+  getEditorMinutesRemaining,
+  resolveSetupStatusFromQuery,
+  type SetupStatus,
+} from '../lib/commerce';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
-const STORAGE_KEY = 'commerce_studio_state_v1';
 const CART_KEY = 'commerce_studio_cart_v1';
 
+// In-memory cache for database-backed setup_complete status (never stored in localStorage)
+let cachedSetupStatus: 'incomplete' | 'complete' | null = null;
+
 interface PersistedState {
-  initialized: boolean;
   settings: SiteSettings;
   sections: HomepageSection[];
   categories: Category[];
@@ -63,33 +68,7 @@ async function hashSecret(plain: string): Promise<string> {
 }
 
 function loadInitialState(): PersistedState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<PersistedState>;
-      return {
-        initialized: parsed.initialized ?? true,
-        settings: { ...DEFAULT_SITE_SETTINGS, ...(parsed.settings ?? {}) },
-        sections: parsed.sections?.length ? parsed.sections : DEFAULT_HOMEPAGE_SECTIONS,
-        categories: parsed.categories?.length ? parsed.categories : DEFAULT_CATEGORIES,
-        products: parsed.products?.length ? parsed.products : DEFAULT_PRODUCTS,
-        menus: parsed.menus?.length ? parsed.menus : DEFAULT_MENUS,
-        pages: parsed.pages?.length ? parsed.pages : DEFAULT_PAGES,
-        orders: parsed.orders ?? DEFAULT_ORDERS,
-        coupons: parsed.coupons ?? DEFAULT_COUPONS,
-        banners: parsed.banners ?? DEFAULT_BANNERS,
-        team: parsed.team?.length ? parsed.team : DEFAULT_TEAM,
-        auditLog: parsed.auditLog ?? DEFAULT_AUDIT_LOG,
-        editorPasswordHash: parsed.editorPasswordHash ?? null,
-        subscribers: parsed.subscribers ?? [],
-        contactMessages: parsed.contactMessages ?? [],
-      };
-    }
-  } catch {
-    // Fallback to clean defaults
-  }
   return {
-    initialized: true,
     settings: DEFAULT_SITE_SETTINGS,
     sections: DEFAULT_HOMEPAGE_SECTIONS,
     categories: DEFAULT_CATEGORIES,
@@ -153,7 +132,9 @@ function loadInitialCart(): CartItem[] {
 interface StoreContextValue {
   // Store data
   isSupabaseMode: boolean;
-  needsSetupWizard: boolean;
+  setupStatus: SetupStatus;
+  setupError: string | null;
+  retrySetupCheck: () => void;
   settings: SiteSettings;
   sections: HomepageSection[];
   categories: Category[];
@@ -237,7 +218,6 @@ interface StoreContextValue {
     ownerPassword: string;
     editorPassword: string;
   }) => Promise<void>;
-  resetToEmptyForWizard: () => void;
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -269,9 +249,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   });
   const [adminUser, setAdminUser] = useState<Profile | null>(null);
 
+  // Database-backed setup_complete state (cached in memory only; never read from localStorage or auth session)
+  const [setupStatus, setSetupStatus] = useState<SetupStatus>(() =>
+    cachedSetupStatus ?? 'loading'
+  );
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setupCheckAttempt, setSetupCheckAttempt] = useState<number>(0);
+
   // Site Editor 15-minute inactivity session (in-memory)
   const [editorExpiresAt, setEditorExpiresAt] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  const retrySetupCheck = useCallback(() => {
+    cachedSetupStatus = null;
+    setSetupError(null);
+    setSetupStatus('loading');
+    setSetupCheckAttempt((n) => n + 1);
+  }, []);
 
   // Sync primary color CSS variable and document title dynamically from site_settings
   useEffect(() => {
@@ -282,17 +276,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [state.settings.primary_color, state.settings.seo_title]);
 
-  // Persist local state when not using live Supabase
-  useEffect(() => {
-    if (!isSupabaseConfigured) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      } catch {
-        // Ignore storage quota errors
-      }
-    }
-  }, [state]);
-
   useEffect(() => {
     try {
       localStorage.setItem(CART_KEY, JSON.stringify(cart));
@@ -301,7 +284,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [cart]);
 
-  // Tick every 30s to update Site Editor inactivity countdown and auto-lock on expiry
+  // Tick every 15s to update Site Editor inactivity countdown and auto-lock on expiry
   useEffect(() => {
     if (!editorExpiresAt) return;
     const id = window.setInterval(() => {
@@ -314,62 +297,127 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(id);
   }, [editorExpiresAt]);
 
-  // If Supabase is configured, hydrate initial data from Supabase Postgres
+  // Fetch setup_complete once on app start and cache in memory.
+  // Never redirect to /setup on a failed request (network, missing env vars, RLS policy error).
   useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) return;
     let cancelled = false;
+
+    const hydrateStoreData = async () => {
+      if (!supabase) return;
+      const [
+        settingsRes,
+        sectionsRes,
+        categoriesRes,
+        productsRes,
+        menusRes,
+        pagesRes,
+        couponsRes,
+        bannersRes,
+      ] = await Promise.all([
+        supabase.from('site_settings').select('*').eq('id', 'default').maybeSingle(),
+        supabase.from('homepage_sections').select('*').order('sort_order', { ascending: true }),
+        supabase.from('categories').select('*').order('sort_order', { ascending: true }),
+        supabase.from('products').select('*').order('created_at', { ascending: false }),
+        supabase.from('menus').select('*'),
+        supabase.from('pages').select('*'),
+        supabase.from('coupons').select('*'),
+        supabase.from('banners').select('*'),
+      ]);
+      if (cancelled) return;
+
+      if (settingsRes.error) {
+        console.error('[Store] Failed to load storefront site_settings:', settingsRes.error);
+      }
+
+      setState((prev) => ({
+        ...prev,
+        settings: settingsRes.data
+          ? { ...DEFAULT_SITE_SETTINGS, ...(settingsRes.data as SiteSettings) }
+          : prev.settings,
+        sections: sectionsRes.data?.length
+          ? (sectionsRes.data as HomepageSection[])
+          : prev.sections,
+        categories: categoriesRes.data?.length
+          ? (categoriesRes.data as Category[])
+          : prev.categories,
+        products: productsRes.data?.length ? (productsRes.data as Product[]) : prev.products,
+        menus: menusRes.data?.length ? (menusRes.data as SiteMenu[]) : prev.menus,
+        pages: pagesRes.data?.length ? (pagesRes.data as SitePage[]) : prev.pages,
+        coupons: couponsRes.data?.length ? (couponsRes.data as Coupon[]) : prev.coupons,
+        banners: bannersRes.data?.length ? (bannersRes.data as Banner[]) : prev.banners,
+      }));
+    };
+
     (async () => {
+      if (!isSupabaseConfigured || !supabase) {
+        const msg =
+          'Missing Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY).';
+        console.error('[Store] Unable to load store:', msg);
+        if (!cancelled) {
+          setSetupError(msg);
+          setSetupStatus('error');
+        }
+        return;
+      }
+
+      // Use in-memory cached status if already verified this page load
+      if (cachedSetupStatus !== null) {
+        if (!cancelled) {
+          setSetupStatus(cachedSetupStatus);
+        }
+        if (cachedSetupStatus === 'complete') {
+          try {
+            await hydrateStoreData();
+          } catch (err) {
+            console.error('[Store] Failed to hydrate store data:', err);
+          }
+        }
+        return;
+      }
+
       try {
-        const [
-          settingsRes,
-          sectionsRes,
-          categoriesRes,
-          productsRes,
-          menusRes,
-          pagesRes,
-          couponsRes,
-          bannersRes,
-        ] = await Promise.all([
-          supabase.from('public_site_settings').select('*').eq('id', 'default').maybeSingle(),
-          supabase.from('homepage_sections').select('*').order('sort_order', { ascending: true }),
-          supabase.from('categories').select('*').order('sort_order', { ascending: true }),
-          supabase.from('products').select('*').order('created_at', { ascending: false }),
-          supabase.from('menus').select('*'),
-          supabase.from('pages').select('*'),
-          supabase.from('coupons').select('*'),
-          supabase.from('banners').select('*'),
-        ]);
+        const setupRes = await supabase
+          .from('site_settings')
+          .select('key, value')
+          .eq('key', 'setup_complete')
+          .maybeSingle();
+
         if (cancelled) return;
 
-        if (!settingsRes.data) {
-          setState((prev) => ({ ...prev, initialized: false }));
+        const resolved = resolveSetupStatusFromQuery(setupRes);
+        if (resolved.status === 'error') {
+          console.error(
+            '[Store] Unable to verify setup_complete from site_settings:',
+            setupRes.error
+          );
+          setSetupError(resolved.errorMessage);
+          setSetupStatus('error');
           return;
         }
 
-        setState((prev) => ({
-          ...prev,
-          initialized: true,
-          settings: { ...DEFAULT_SITE_SETTINGS, ...(settingsRes.data as SiteSettings) },
-          sections: sectionsRes.data?.length
-            ? (sectionsRes.data as HomepageSection[])
-            : prev.sections,
-          categories: categoriesRes.data?.length
-            ? (categoriesRes.data as Category[])
-            : prev.categories,
-          products: productsRes.data?.length ? (productsRes.data as Product[]) : prev.products,
-          menus: menusRes.data?.length ? (menusRes.data as SiteMenu[]) : prev.menus,
-          pages: pagesRes.data?.length ? (pagesRes.data as SitePage[]) : prev.pages,
-          coupons: couponsRes.data?.length ? (couponsRes.data as Coupon[]) : prev.coupons,
-          banners: bannersRes.data?.length ? (bannersRes.data as Banner[]) : prev.banners,
-        }));
-      } catch {
-        // Keep defaults if tables aren't migrated yet
+        cachedSetupStatus = resolved.status;
+        setSetupError(null);
+
+        if (resolved.status === 'complete') {
+          await hydrateStoreData();
+        }
+        if (!cancelled) {
+          setSetupStatus(resolved.status);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unexpected network error while loading store.';
+        console.error('[Store] Unable to load store:', err);
+        if (!cancelled) {
+          setSetupError(msg);
+          setSetupStatus('error');
+        }
       }
     })();
+
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [setupCheckAttempt]);
 
   const editorMinutesLeft = useMemo(
     () => getEditorMinutesRemaining(editorExpiresAt, nowTick),
@@ -1226,57 +1274,128 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       ownerPassword,
       editorPassword,
     }) => {
-      const safeName = businessName.trim() || '[Business Name]';
-      const safeColor = primaryColor.trim() || '#1F6F5C';
-
-      if (isSupabaseConfigured && supabase) {
-        await supabase.auth.signUp({
-          email: ownerEmail.trim(),
-          password: ownerPassword,
-          options: { data: { full_name: ownerName.trim() } },
-        });
-        await supabase.rpc('bootstrap_store', {
-          p_business_name: safeName,
-          p_primary_color: safeColor,
-          p_industry: industry.trim(),
-          p_logo_url: logoUrl,
-          p_editor_password: editorPassword,
-        });
+      if (!isSupabaseConfigured || !supabase) {
+        throw new Error(
+          'Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY first.'
+        );
       }
 
-      const editorHash = await hashSecret(editorPassword);
+      const safeName = businessName.trim();
+      const safeColor = primaryColor.trim() || '#1F6F5C';
+      const safeEmail = ownerEmail.trim().toLowerCase();
+      const safeOwnerName = ownerName.trim() || safeEmail;
+
+      // 1. Create or authenticate the owner account in Supabase Auth
+      let activeUserId: string | null = null;
+      const signUpRes = await supabase.auth.signUp({
+        email: safeEmail,
+        password: ownerPassword,
+        options: { data: { full_name: safeOwnerName } },
+      });
+
+      if (signUpRes.error) {
+        const msgLower = signUpRes.error.message.toLowerCase();
+        if (msgLower.includes('already') || msgLower.includes('registered') || msgLower.includes('exists')) {
+          const signInRes = await supabase.auth.signInWithPassword({
+            email: safeEmail,
+            password: ownerPassword,
+          });
+          if (signInRes.error || !signInRes.data.session) {
+            throw new Error(
+              signInRes.error?.message ||
+                'An account with this email already exists, but signing in failed. Verify the password and try again.'
+            );
+          }
+          activeUserId = signInRes.data.user.id;
+        } else {
+          throw new Error(signUpRes.error.message);
+        }
+      } else if (signUpRes.data.session?.user) {
+        activeUserId = signUpRes.data.session.user.id;
+      } else {
+        // Either email confirmation is enabled OR the email already exists in Supabase Auth
+        const signInRes = await supabase.auth.signInWithPassword({
+          email: safeEmail,
+          password: ownerPassword,
+        });
+        if (signInRes.error || !signInRes.data.session) {
+          const signInErr = (signInRes.error?.message || '').toLowerCase();
+          const alreadyExists =
+            Array.isArray(signUpRes.data.user?.identities) &&
+            signUpRes.data.user.identities.length === 0;
+
+          if (signInErr.includes('confirm')) {
+            throw new Error(
+              'Owner account created, but Supabase requires email confirmation before signing in. Confirm your email (or disable Confirm email in Supabase Authentication → Providers → Email) and submit again.'
+            );
+          }
+          if (alreadyExists || signInErr.includes('invalid login credentials')) {
+            throw new Error(
+              'An account with this email already exists in Supabase with a different password. Enter that password, use a different email, or delete/reset the user in Supabase Authentication → Users.'
+            );
+          }
+          throw new Error(
+            signInRes.error?.message ||
+              'Unable to sign in to complete setup. Check Supabase Authentication settings and try again.'
+          );
+        }
+        activeUserId = signInRes.data.user.id;
+      }
+
+      // 2. Save branding, owner profile, hashed editor password, and setup_complete = true strictly via complete_setup RPC
+      const { data, error } = await supabase.rpc('complete_setup', {
+        p_business_name: safeName,
+        p_primary_color: safeColor,
+        p_industry: industry.trim(),
+        p_logo_url: logoUrl,
+        p_owner_name: safeOwnerName,
+        p_owner_email: safeEmail,
+        p_editor_password: editorPassword,
+      });
+
+      if (error) {
+        console.error('[Setup Wizard] complete_setup RPC failed:', error);
+        throw new Error(error.message || 'Unable to complete store setup.');
+      }
+
+      const result = (data ?? {}) as {
+        owner_id?: string;
+        owner_email?: string;
+        owner_name?: string;
+        business_name?: string;
+      };
+
       const ownerProfile: Profile = {
-        id: `owner-${Date.now()}`,
-        email: ownerEmail.trim(),
-        full_name: ownerName.trim() || '[Owner name]',
+        id: result.owner_id || activeUserId || `owner-${Date.now()}`,
+        email: result.owner_email || safeEmail,
+        full_name: result.owner_name || safeOwnerName,
         phone: '+91 [number]',
         role: 'owner',
         avatar_url: null,
         created_at: new Date().toISOString(),
       };
 
+      // Cache setup_complete = true in memory immediately after database confirmation
+      cachedSetupStatus = 'complete';
+      setSetupError(null);
+      setSetupStatus('complete');
+
       setState((prev) => ({
         ...prev,
-        initialized: true,
-        editorPasswordHash: editorHash,
         settings: {
-          ...DEFAULT_SITE_SETTINGS,
-          business_name: safeName,
+          ...prev.settings,
+          business_name: result.business_name || safeName,
           primary_color: safeColor,
           industry: industry.trim(),
           logo_url: logoUrl,
-          upi_payee_name: safeName,
-          seo_title: safeName,
+          upi_payee_name: result.business_name || safeName,
+          seo_title: result.business_name || safeName,
           updated_at: new Date().toISOString(),
         },
-        sections: DEFAULT_HOMEPAGE_SECTIONS,
-        categories: DEFAULT_CATEGORIES,
-        products: DEFAULT_PRODUCTS,
-        menus: DEFAULT_MENUS,
-        pages: DEFAULT_PAGES.map((p) =>
-          p.slug === 'about' ? { ...p, title: `About ${safeName}` } : p
+        pages: prev.pages.map((p) =>
+          p.slug === 'about' ? { ...p, title: `About ${result.business_name || safeName}` } : p
         ),
-        team: [ownerProfile, ...DEFAULT_TEAM.slice(1)],
+        team: [ownerProfile, ...prev.team.filter((m) => m.role !== 'owner')],
       }));
 
       setAdminUser(ownerProfile);
@@ -1284,14 +1403,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const resetToEmptyForWizard = useCallback(() => {
-    setState((prev) => ({ ...prev, initialized: false }));
-  }, []);
-
   const value = useMemo<StoreContextValue>(
     () => ({
       isSupabaseMode: isSupabaseConfigured,
-      needsSetupWizard: !state.initialized,
+      setupStatus,
+      setupError,
+      retrySetupCheck,
       settings: state.settings,
       sections: [...state.sections].sort((a, b) => a.sort_order - b.sort_order),
       categories: [...state.categories].sort((a, b) => a.sort_order - b.sort_order),
@@ -1321,7 +1438,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       adminUser,
       signInAdmin,
       signOutAdmin,
-      hasEditorPasswordConfigured: Boolean(state.editorPasswordHash),
+      hasEditorPasswordConfigured: isSupabaseConfigured || Boolean(state.editorPasswordHash),
       editorUnlocked,
       editorMinutesLeft,
       unlockEditor,
@@ -1346,9 +1463,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       subscribeNewsletter,
       submitContactForm,
       completeSetupWizard,
-      resetToEmptyForWizard,
     }),
     [
+      setupStatus,
+      setupError,
+      retrySetupCheck,
       state,
       customers,
       cart,
@@ -1392,7 +1511,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       subscribeNewsletter,
       submitContactForm,
       completeSetupWizard,
-      resetToEmptyForWizard,
     ]
   );
 

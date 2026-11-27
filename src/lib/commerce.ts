@@ -328,3 +328,48 @@ export function getOrderStatusMeta(status: OrderStatus): {
       return { label: 'Cancelled', shortLabel: 'Cancelled', badgeClass: 'badge-grey' };
   }
 }
+
+export type SetupStatus = 'loading' | 'incomplete' | 'complete' | 'error';
+
+/**
+ * Resolves store setup state strictly from the database query result for
+ * site_settings (key = 'setup_complete').
+ *
+ * - Any query error -> 'error' (NEVER 'incomplete' / never redirect to /setup)
+ * - Query succeeds with value === true -> 'complete'
+ * - Query succeeds with no row or value !== true -> 'incomplete'
+ */
+export function resolveSetupStatusFromQuery(result: {
+  data?: { key?: string | null; value?: unknown } | null;
+  error?: { message?: string } | null;
+}): { status: 'incomplete' | 'complete' | 'error'; errorMessage: string | null } {
+  if (result.error) {
+    return {
+      status: 'error',
+      errorMessage: result.error.message || 'Unable to verify store setup status.',
+    };
+  }
+
+  if (result.data && (result.data.value === true || result.data.value === 'true')) {
+    return { status: 'complete', errorMessage: null };
+  }
+
+  return { status: 'incomplete', errorMessage: null };
+}
+
+/**
+ * Determines top-level app routing behavior based on database-backed setupStatus.
+ */
+export function getSetupRouteDecision(
+  setupStatus: SetupStatus,
+  pathname: string
+): 'render_loading' | 'render_error' | 'redirect_setup' | 'redirect_home' | 'render_app' {
+  if (setupStatus === 'loading') return 'render_loading';
+  if (setupStatus === 'error') return 'render_error';
+  if (setupStatus === 'incomplete') {
+    return pathname === '/setup' ? 'render_app' : 'redirect_setup';
+  }
+  // setupStatus === 'complete': /setup must redirect home for everyone
+  return pathname === '/setup' ? 'redirect_home' : 'render_app';
+}
+

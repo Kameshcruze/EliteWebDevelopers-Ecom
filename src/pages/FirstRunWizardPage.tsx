@@ -1,11 +1,12 @@
 import React, { useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Navigate, useNavigate } from 'react-router-dom';
+import { AlertCircle } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 
 const PRESET_COLORS = ['#1F6F5C', '#1D4ED8', '#9A3412', '#6B21A8', '#1A1A1A'];
 
 export function FirstRunWizardPage() {
-  const { completeSetupWizard } = useStore();
+  const { setupStatus, completeSetupWizard } = useStore();
   const navigate = useNavigate();
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -19,6 +20,10 @@ export function FirstRunWizardPage() {
   const [editorPassword, setEditorPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  if (setupStatus === 'complete') {
+    return <Navigate to="/" replace />;
+  }
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -62,7 +67,14 @@ export function FirstRunWizardPage() {
         ownerPassword,
         editorPassword,
       });
-      navigate('/admin');
+      navigate('/admin', { replace: true });
+    } catch (err) {
+      console.error('[Setup Wizard] Failed to save setup:', err);
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to save store setup. Please check your details and try again.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -244,7 +256,15 @@ export function FirstRunWizardPage() {
             </div>
           </div>
 
-          {error && <p className="text-[13px] text-[#9E2424] font-medium">{error}</p>}
+          {error && (
+            <div
+              role="alert"
+              className="rounded-[12px] border border-[#E5B4B4] bg-[#FDECEC] p-3.5 flex items-start gap-2.5 text-[13px] text-[#9E2424] font-medium leading-relaxed"
+            >
+              <AlertCircle size={18} strokeWidth={2} className="shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{error}</span>
+            </div>
+          )}
 
           <button type="submit" disabled={submitting} className="ds-btn-primary w-full">
             {submitting ? 'Setting up store...' : 'Create store and seed sample content'}

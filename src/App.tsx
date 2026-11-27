@@ -7,7 +7,8 @@ import {
   useLocation,
 } from 'react-router-dom';
 import { StoreProvider, useStore } from './context/StoreContext';
-import { canAccessAdminSection } from './lib/commerce';
+import { AlertCircle } from 'lucide-react';
+import { canAccessAdminSection, getSetupRouteDecision } from './lib/commerce';
 
 // Storefront Pages
 import { HomePage } from './pages/storefront/HomePage';
@@ -78,13 +79,60 @@ function RequireAdmin({
 }
 
 function AppRoutes() {
-  const { needsSetupWizard } = useStore();
+  const { setupStatus, retrySetupCheck } = useStore();
   const location = useLocation();
-  const params = new URLSearchParams(location.search);
-  const bypassWizard = params.get('autostart') === '1';
+  const decision = getSetupRouteDecision(setupStatus, location.pathname);
 
-  if (needsSetupWizard && !bypassWizard && location.pathname !== '/setup') {
+  if (decision === 'render_loading') {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center px-4">
+        <div className="ds-card w-full max-w-[400px] text-center py-8">
+          <p className="text-[15px] font-semibold text-[var(--ink)]">Loading store...</p>
+          <p className="mt-1 text-[13px] text-[var(--muted)]">
+            Checking store configuration.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (decision === 'render_error') {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center px-4">
+        <div
+          role="alert"
+          className="ds-card w-full max-w-[440px] text-center space-y-4 py-8"
+        >
+          <div className="w-[52px] h-[52px] rounded-full bg-[#FDECEC] text-[#9E2424] mx-auto flex items-center justify-center">
+            <AlertCircle size={24} strokeWidth={2} aria-hidden="true" />
+          </div>
+          <div>
+            <h1 className="text-[22px] font-bold text-[var(--ink)]">
+              Unable to load store
+            </h1>
+            <p className="mt-2 text-[14px] text-[var(--muted)] leading-relaxed">
+              We could not reach the store database. Check your connection or configuration and try
+              again. Technical details have been logged to the browser console.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={retrySetupCheck}
+            className="ds-btn-primary w-full"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (decision === 'redirect_setup') {
     return <Navigate to="/setup" replace />;
+  }
+
+  if (decision === 'redirect_home') {
+    return <Navigate to="/" replace />;
   }
 
   return (
@@ -92,7 +140,16 @@ function AppRoutes() {
       <ScrollToTop />
       <Routes>
         {/* First-Run Setup Wizard */}
-        <Route path="/setup" element={<FirstRunWizardPage />} />
+        <Route
+          path="/setup"
+          element={
+            setupStatus === 'complete' ? (
+              <Navigate to="/" replace />
+            ) : (
+              <FirstRunWizardPage />
+            )
+          }
+        />
 
         {/* Storefront */}
         <Route path="/" element={<HomePage />} />
